@@ -1,0 +1,65 @@
+#!/usr/bin/env node
+// scripts/render-letter <application-slug> — render the application's cover
+// letter (database document) to
+// out/applications/<slug>/<Your-Name>-CoverLetter-<Company>.pdf via Typst,
+// then verify extraction: every body sentence must be recoverable verbatim
+// from pdftotext, on exactly one page. The PDF and the gate result
+// are registered in generated_files. The letterhead comes from the profile.
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { ROOT, appOutDir, closeDb, getApplication, getProfile, registerFile } from "./lib/common.mjs";
+
+const slug = process.argv[2];
+async function fail(msg) {
+  console.error(msg);
+  await closeDb();
+  process.exit(1);
+}
+if (!slug) await fail("usage: scripts/render-letter <application-slug>");
+
+const app = await getApplication(slug);
+if (!app) await fail(`no application "${slug}"`);
+if (!app.doc.cover_letter) await fail(`application ${slug} has no cover letter — run: scripts/tailor ${slug}`);
+const compSlug = (String(app.posting.company ?? "").match(/[A-Za-z0-9]+/g) ?? []).join("-");
+if (!compSlug) await fail(`application ${slug} has no company — cannot build a company-specific filename`);
+const profile = await getProfile();
+if (!profile?.name) await fail("the profile has no name — fill it in under Settings → Profile");
+
+const outDir = appOutDir(slug);
+fs.mkdirSync(outDir, { recursive: true });
+const md = path.join(outDir, "cover-letter.md"); // working copy of the database document
+const typ = path.join(outDir, "cover-letter.typ");
+// Recruiters see the filename: it carries the profile name and the company.
+const nameSlug = (String(profile.name).match(/[A-Za-z0-9]+/g) ?? []).join("-");
+const pdf = path.join(outDir, `${nameSlug ? `${nameSlug}-` : ""}CoverLetter-${compSlug}.pdf`);
+const jsonPath = path.join(outDir, `.letter-result-${process.pid}.json`);
+fs.writeFileSync(md, app.doc.cover_letter.content);
+
+const res = spawnSync(
+  "uv",
+  [
+    "run", "--quiet", "--script", path.join(ROOT, "scripts", "lib", "render_letter.py"), md, typ, pdf,
+    "--name", profile.name,
+    "--contact", [profile.location, profile.phone, profile.email].filter(Boolean).join(" · "),
+    "--json", jsonPath,
+  ],
+  { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] }
+);
+if (res.error) await fail(`could not start the renderer (is uv on PATH?): ${res.error.message}`);
+
+let result = null;
+try {
+  result = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+  fs.rmSync(jsonPath);
+} catch {
+  /* renderer exited before the gate ran (e.g. unfilled slots) */
+}
+const rel = (p) => path.relative(ROOT, p);
+if (result && fs.existsSync(pdf)) {
+  await registerFile({ application_slug: slug, kind: "cover_letter_pdf", relPath: rel(pdf), pages: result.pages, checks: result.checks });
+  await registerFile({ application_slug: slug, kind: "typst_source", relPath: rel(typ) });
+  console.log(`${result.ok ? "rendered" : "rendered but FAILED the extraction gate"}: ${rel(pdf)}`);
+}
+await closeDb();
+process.exit(res.status ?? 1);

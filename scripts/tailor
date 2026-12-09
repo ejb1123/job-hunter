@@ -1,0 +1,405 @@
+#!/usr/bin/env node
+// scripts/tailor <application-slug> [--force] [--dry-run]
+//
+// Assembly plumbing for the per-application tailoring workflow
+// (docs/workflows/tailor.md). Deterministic, no LLM calls: it arranges
+// existing, already-audited material; every judgment call is left as a
+// marked TODO for the foreground session + the user.
+//
+// Reads (all from the database):
+//         the application + its frozen posting document
+//         the score worksheet for its posting (required)
+//         the resume variant for the application's track
+//         the experience bank (entry ids ground every claim)
+// Writes two application documents:
+//         resume        track variant, role bullets reordered so the
+//                       strongest evidence for THIS posting's matched
+//                       requirements leads; each bullet annotated with its
+//                       bank entry id; header comment lists gap
+//                       requirements + TODO-mirror keyword suggestions
+//                       (honest synonym swaps only — never new claims).
+//                       The header also carries the ATS block: posting
+//                       terms missing from the draft that a bank entry
+//                       states (scripts/lib/ats.mjs), each with its entry
+//                       id, so the drafter can cover them truthfully; and
+//                       the real gaps, named so nobody adds them.
+//         cover_letter  scaffold with evidence slots referencing bank
+//                       entry ids; zero boilerplate praise.
+//
+// Refuses to overwrite existing drafts unless --force (the replaced text
+// is kept in `revisions` either way). --dry-run prints the resume draft's
+// header comment and the ATS line and writes nothing.
+import {
+  getApplication, getWorksheet, variantForTrack, loadBank, getProfile, saveDocument, closeDb, localDay,
+} from "./lib/common.mjs";
+import { TECH, RESPONSIBILITY } from "./lib/lexicon.mjs";
+import { applicationReport, headline } from "./lib/ats.mjs";
+
+const args = process.argv.slice(2);
+const slug = args.find((a) => !a.startsWith("--"));
+const force = args.includes("--force");
+const dryRun = args.includes("--dry-run");
+if (!slug) {
+  console.error("usage: scripts/tailor <application-slug> [--force] [--dry-run]");
+  process.exit(1);
+}
+const die = async (msg) => {
+  console.error(msg);
+  await closeDb();
+  process.exit(1);
+};
+
+const app = await getApplication(slug);
+if (!app) await die(`no application "${slug}" — promote the posting first (scripts/promote <uid>)`);
+if (!app.doc.posting) await die(`application ${slug} has no posting document — add the JD on its page first`);
+const postingMd = app.doc.posting.content;
+const company = app.posting.company ?? slug;
+const title = app.posting.title ?? "(role)";
+
+// ---- score worksheet (required: it decides which evidence leads) ----
+const uid = app.posting.posting_id;
+const ws = uid ? await getWorksheet(uid) : null;
+if (!ws) {
+  await die(
+    uid
+      ? `no score worksheet for ${uid} — run: scripts/score-posting ${uid}\n` +
+        `then adjudicate its needs_review rows (docs/workflows/tailor.md step 1) before tailoring.`
+      : `application ${slug} is not linked to a posting — score by hand (scripts/jh worksheet put) before tailoring.`
+  );
+}
+const rows = (ws.requirements ?? []).map((r, i) => ({ ...r, n: i + 1 }));
+
+// ---- track variant ----
+const track = String(app.track ?? "").trim().toLowerCase();
+const variant = track ? await variantForTrack(track) : null;
+if (!variant) {
+  await die(`application track is "${app.track ?? "(unset)"}" — set its track on the application page (no resume variant for track ${track || "?"})`);
+}
+const trackFile = variant.id;
+const trackMd = variant.content;
+
+// ---- overwrite guard (drafts may hold hand edits) ----
+const existing = ["resume", "cover_letter"].filter((k) => app.doc[k]);
+if (existing.length && !force && !dryRun) {
+  await die(
+    `already drafted: ${existing.join(", ")} — re-running would replace hand edits. ` +
+      `Edit the documents on the application page, or pass --force.`
+  );
+}
+
+// ---- relevance: which bank entries support this posting's requirements ----
+const POINTS = { strong: 1, partial: 0.5, gap: 0 };
+const rowWeight = (r) => (r.kind === "nice" ? 0.5 : 1) * (POINTS[r.status] ?? 0);
+const relevance = new Map(); // bank entry id -> summed weight
+const supports = new Map(); // bank entry id -> [requirement row numbers]
+for (const r of rows) {
+  const w = rowWeight(r);
+  if (!w) continue;
+  for (const ev of r.matched_evidence ?? []) {
+    relevance.set(ev.entry, (relevance.get(ev.entry) ?? 0) + w);
+    (supports.get(ev.entry) ?? supports.set(ev.entry, []).get(ev.entry)).push(r.n);
+  }
+}
+
+// ---- map each resume bullet to its bank entry (token overlap) ----
+const bank = await loadBank();
+const STOP = new Set(
+  "the and for with all was were are that this from into over across between per not our their its own than then when where which while have has had been being also more most very each every some".split(" ")
+);
+const tokens = (s) =>
+  new Set(
+    String(s)
+      .toLowerCase()
+      .replace(/\[needed:[^\]]*\]/g, "")
+      .match(/[a-z0-9#+][a-z0-9#+./-]*/g)
+      // length floor, except tech names like "c#" that carry # or +
+      ?.filter((t) => (t.length >= 3 || /[#+]/.test(t)) && !STOP.has(t)) ?? []
+  );
+const bankTok = bank.entries.map((e) => ({ e, tok: tokens(e.text + " " + e.skills.join(" ")) }));
+
+function matchBullet(text, roleHint) {
+  const bt = tokens(text);
+  if (!bt.size) return null;
+  let best = null;
+  for (const { e, tok } of bankTok) {
+    // prefer entries from the same employer section when the heading names it
+    const sameRole = roleHint && e.section.toLowerCase().includes(roleHint);
+    let hit = 0;
+    for (const t of bt) if (tok.has(t)) hit++;
+    // Score = how much of the BULLET the entry accounts for (bullets derive
+    // from entries, so this is the direction that means "grounds it").
+    // A min-size denominator instead lets a tiny entry ("VMware") score a
+    // perfect 1.0 against any bullet mentioning it — observed stealing the
+    // flagship Proxmox bullet's annotation in a dry run. hit >= 2
+    // keeps single-token coincidences out entirely.
+    const score = hit < 2 ? 0 : (hit / bt.size) * (sameRole || !roleHint ? 1 : 0.6);
+    if (!best || score > best.score) best = { e, score };
+  }
+  return best && best.score >= 0.3 ? best.e : null;
+}
+
+/** "Systems Engineer — Acme Corp, Springfield, IL (…)" -> "acme corp" */
+function roleHintFrom(heading) {
+  for (const role of new Set(bank.entries.map((e) => e.section))) {
+    const employer = role.split("—")[0].split(",")[0].trim().toLowerCase();
+    if (employer && heading.toLowerCase().includes(employer)) return employer;
+  }
+  return null;
+}
+
+// ---- restructure the track resume ----
+// Parse into lines; inside each ### role entry, collect the bullet run and
+// reorder by bank-entry relevance (stable: original order breaks ties).
+const outLines = [];
+let roleHint = null;
+let inRoleEntry = false; // only ### role sections get relevance-reordered
+let bulletRun = []; // {line, entry, rel, i}
+const unmatchedBullets = [];
+
+function flushBullets() {
+  if (!bulletRun.length) return;
+  const ordered = inRoleEntry
+    ? bulletRun.slice().sort((a, b) => b.rel - a.rel || a.i - b.i)
+    : bulletRun; // Skills etc. keep their curated order, annotations only
+  ordered
+    .forEach(({ line, entry, rel }) => {
+      const tag = entry
+        ? `<!-- bank:${entry.id}${rel ? ` | supports req ${[...new Set(supports.get(entry.id))].join(",")}` : ""} -->`
+        : "<!-- bank:UNMATCHED — trace to a bank entry or cut; the grounding audit fails untraceable claims -->";
+      outLines.push(`${line} ${tag}`);
+    });
+  bulletRun = [];
+}
+
+for (const raw of trackMd.split("\n")) {
+  const line = raw.replace(/\s+$/, "");
+  if (/^- /.test(line.trim())) {
+    const entry = matchBullet(line.trim().slice(2), roleHint);
+    if (!entry) unmatchedBullets.push(line.trim().slice(2, 82));
+    bulletRun.push({
+      line,
+      entry,
+      rel: entry ? relevance.get(entry.id) ?? 0 : 0,
+      i: bulletRun.length,
+    });
+    continue;
+  }
+  flushBullets();
+  if (/^### /.test(line)) {
+    roleHint = roleHintFrom(line);
+    inRoleEntry = true;
+  } else if (/^## /.test(line)) {
+    roleHint = null;
+    inRoleEntry = false;
+  }
+  outLines.push(line);
+}
+flushBullets();
+
+// ---- TODO-mirror suggestions ----
+// Posting terms (lexicon aliases) that appear in the posting but not in our
+// resume text, where the worksheet shows honest bank evidence for the concept
+// under a different word. Suggestions only — the foreground session adopts a
+// term ONLY where it is factually what the user did (never a new claim).
+const lower = (s) => s.toLowerCase();
+const postingText = lower(postingMd);
+const resumeText = lower(outLines.join("\n").replace(/<!--[\s\S]*?-->/g, ""));
+// word-bounded, lenient to trivial inflection (firewall ~ firewalls)
+const present = (text, term) => {
+  const esc = term.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9])${esc}(?:s|es|ing)?(?![a-z0-9])`, "i").test(text);
+};
+// keyword canon -> best worksheet status + evidence ids (from rows that matched it)
+const canonInfo = new Map();
+for (const r of rows) {
+  for (const k of r.keywords ?? []) {
+    if (k.status === "gap") continue;
+    const cur = canonInfo.get(k.keyword) ?? { status: "partial", evidence: new Set(), note: k.note };
+    if (k.status === "strong") cur.status = "strong";
+    for (const ev of r.matched_evidence ?? []) cur.evidence.add(ev.entry);
+    canonInfo.set(k.keyword, cur);
+  }
+}
+const mirrors = [];
+for (const lex of [...TECH, ...RESPONSIBILITY]) {
+  const info = canonInfo.get(lex.canon);
+  if (!info || !info.evidence.size) continue; // no honest evidence -> no suggestion
+  for (const alias of lex.aliases) {
+    const term = alias.trim();
+    if (term.length < 3) continue;
+    if (present(postingText, term) && !present(resumeText, term)) {
+      mirrors.push({
+        term,
+        canon: lex.canon,
+        status: info.status,
+        evidence: [...info.evidence].slice(0, 4),
+        note: lex.note ?? info.note ?? null,
+      });
+    }
+  }
+}
+
+// ---- gaps / needs-review header ----
+const openRows = rows.filter((r) => r.status === "gap" || r.needs_review);
+const header = [
+  "<!--",
+  `TAILORED DRAFT — ${title} @ ${company} (${uid}), base: resume variant ${trackFile}.`,
+  `Generated by scripts/tailor on ${localDay()}. Not final:`,
+  `work docs/workflows/tailor.md steps 3-7 (judgment, the user gate, grounding audit,`,
+  `render). Comments are stripped by scripts/render-resume and never reach the PDF.`,
+  "",
+  openRows.length
+    ? "OPEN REQUIREMENTS (resolve honestly or accept as gaps — never keyword-stuff):"
+    : "OPEN REQUIREMENTS: none — every worksheet row is adjudicated and matched.",
+  ...openRows.map(
+    (r) =>
+      ` ${r.n}. [${r.status}${r.needs_review ? ", needs_review" : ""}] ${r.requirement.replace(/\s+/g, " ").slice(0, 150)}` +
+      (r.note ? `\n     note: ${r.note.replace(/\s+/g, " ").slice(0, 200)}` : "")
+  ),
+  "",
+  mirrors.length
+    ? "TODO-mirror — posting terms our text covers under a synonym. Swap ONLY where"
+    : "TODO-mirror: none — the posting's recognized terms already appear verbatim.",
+  ...(mirrors.length
+    ? [
+        "factually accurate (confirm with the user; record confirmations in the bank first).",
+        "Never a new claim:",
+        ...mirrors.map(
+          (m) =>
+            ` - posting says "${m.term}" -> our coverage: ${m.canon} [${m.status}] via ${m.evidence.join(", ")}` +
+            (m.note ? `\n     caution: ${m.note}` : "")
+        ),
+      ]
+    : []),
+  "-->",
+  "",
+];
+
+const body = outLines.join("\n").replace(/^\n+/, "") + "\n";
+
+// ---- ATS block: what the posting names that this draft does not say ----
+// The assembled draft is rendered and read the way an ATS reads it (not
+// stored: the saved draft gets its own report below). Terms a bank entry
+// states are safe, truthful additions and go to the drafter with the entry
+// id; terms no entry states are gaps and are named so they stay off the page.
+let atsBlock = [];
+try {
+  const pre = await applicationReport(app, { markdown: header.join("\n") + body, store: false });
+  const m = pre.report.missing;
+  const one = (s) => String(s ?? "").replace(/\s+/g, " ").replace(/--+>/g, "").trim();
+  atsBlock = [
+    "",
+    pre.rubric_state === "scored"
+      ? `ATS — rubric match of this assembled draft: ${pre.rubric_match}/100 (scripts/jh ats ${slug}; deterministic, no AI).`
+      : `ATS — rubric not scored: ${one(pre.report.rubric.thin_reason)}.`,
+    ...(pre.ai_domain ? [`ATS — ${one(pre.report.ai_domain.note)}.`] : []),
+    m.supported.length
+      ? "ATS-supported — posting terms missing from this draft that a bank entry states. Work each"
+      : "ATS-supported: none — every posting term the bank backs is already on the page.",
+    ...(m.supported.length
+      ? [
+          "into a bullet (stronger) or the Skills line, worded as the cited entry words it. The entry",
+          "is the limit: no number, scope or tool beyond it. Read the entry before using the term:",
+          ...m.supported.map(
+            (x) =>
+              ` - [${x.class === "must" ? "must-have" : x.class === "duty" ? "core duty" : "nice-to-have"}] ${x.label} -> ${x.entries
+                .slice(0, 3)
+                .map((e) => `${e.id} (${e.strength})`)
+                .join(", ")}${x.caution?.length ? ` · read first: ${x.caution.join(", ")}` : ""}\n     entry says: ${one(x.entries[0].snippet).slice(0, 170)}`
+          ),
+        ]
+      : []),
+    ...(m.their_wording.length
+      ? [
+          "ATS-wording — on the page under another spelling; use the posting's spelling where it reads naturally:",
+          ...m.their_wording.map((x) => ` - ${x.label}: posting "${x.posting_says.join('", "')}" / draft "${x.resume_says.join('", "')}"`),
+        ]
+      : []),
+    m.gaps.length
+      ? `ATS-gaps — the posting names these and NO bank entry states them. Never add them: ${m.gaps.map((g) => g.label).join(", ")}.`
+      : "ATS-gaps: none.",
+  ];
+} catch (e) {
+  atsBlock = ["", `ATS block not computed (${String(e.message).replace(/\s+/g, " ").slice(0, 160)}) — run scripts/jh ats ${slug} after rendering.`];
+}
+header.splice(header.length - 2, 0, ...atsBlock); // before the closing "-->"
+
+const resumeDraft = header.join("\n") + body;
+
+// ---- cover-letter scaffold ----
+// Top matched requirements by weight -> evidence slots. No praise filler:
+// the scaffold's only sentences are placeholders that demand specifics.
+const topRows = rows
+  .filter((r) => (r.matched_evidence ?? []).length && (POINTS[r.status] ?? 0) > 0)
+  .sort((a, b) => rowWeight(b) - rowWeight(a) || a.n - b.n)
+  .slice(0, 3);
+const gapRows = rows.filter((r) => r.status === "gap");
+
+const profile = await getProfile();
+const letter = `<!--
+COVER LETTER SCAFFOLD — ${title} @ ${company} (${uid}).
+Generated by scripts/tailor; every [SLOT] is foreground judgment. Rules:
+- Every factual sentence traces to a bank entry id: keep a "bank:<id>" HTML
+  comment next to the text it grounds — the audit reads them. (Spelled out
+  here without comment brackets: HTML comments do not nest.)
+- Zero boilerplate praise. No "I am excited", no company flattery, no
+  restating the resume. Specifics or nothing. Direct voice, first person.
+- Passes the no-ai-slop check: no em-dashes, no banned
+  intensifiers, no hollow assertions.
+- Gaps get an honest bridge, not silence (docs/workflows/tailor.md step 3).
+-->
+
+# Cover letter — ${title}, ${company}
+
+To the ${company} hiring team,
+
+[SLOT: opening — one or two sentences naming the role and the user's single
+strongest hook for it. Suggested evidence: ${topRows[0] ? (topRows[0].matched_evidence ?? []).slice(0, 2).map((e) => e.entry).join(", ") : "(adjudicate the worksheet first)"}]
+
+${topRows
+  .map(
+    (r) => `[SLOT: evidence — posting requirement ${r.n}: "${r.requirement.replace(/\s+/g, " ").slice(0, 140)}"
+One short paragraph of what the user actually did, with the checkable specifics.
+Ground in: ${(r.matched_evidence ?? []).map((e) => e.entry).join(", ")}]
+<!-- bank:${(r.matched_evidence ?? [])[0]?.entry ?? "?"} -->`
+  )
+  .join("\n\n")}
+
+[SLOT: gap bridge — address the real gaps honestly${gapRows.length ? ` (worksheet rows ${gapRows.map((r) => r.n).join(", ")})` : ""}: what adjacent
+thing the user has done and how it transfers. Omit the slot only if the user + foreground
+explicitly accept the gaps as unaddressed — note that in the application's notes.]
+
+[SLOT: logistics — anything the posting itself raises: shifts/coverage,
+location/commute, start date, requisition id. Answer only what it asks.]
+
+[SLOT: close — one sentence, concrete next step. No thank-you padding.]
+
+${profile?.name ?? ""}
+${[profile?.email, profile?.phone].filter(Boolean).join(" · ")}
+`;
+if (dryRun) {
+  console.log(header.join("\n"));
+  console.log(`(dry run: nothing written — ${unmatchedBullets.length} unmatched bullets, ${mirrors.length} TODO-mirror suggestions, ${openRows.length} open requirements)`);
+  await closeDb();
+  process.exit(0);
+}
+await saveDocument(slug, "resume", resumeDraft, { by: "tailor" });
+await saveDocument(slug, "cover_letter", letter, { by: "tailor" });
+
+// ---- report ----
+console.log(`${title} @ ${company} — track ${track.toUpperCase()} base: resume variant ${trackFile}`);
+console.log(`worksheet: ${uid} (score ${ws.score?.value ?? "?"}/10, ${openRows.length} open rows${ws.needs_review_count ? `, ${ws.needs_review_count} needs_review — adjudicate before drafting` : ""})`);
+console.log(`wrote resume draft for ${slug}`);
+console.log(`  bullets annotated with bank ids; ${unmatchedBullets.length ? `UNMATCHED: ${unmatchedBullets.length} (${unmatchedBullets[0]}…)` : "all bullets traced to bank entries"}`);
+console.log(`  ${mirrors.length} TODO-mirror suggestion${mirrors.length === 1 ? "" : "s"}, ${openRows.length} open requirement${openRows.length === 1 ? "" : "s"} in the header comment`);
+console.log(`wrote cover-letter scaffold (${topRows.length} evidence slots + gap-bridge + logistics)`);
+try {
+  const r = await applicationReport(await getApplication(slug));
+  console.log(`ATS: ${headline(r)}`);
+  console.log(`  the header comment lists the missing terms the bank backs, with entry ids (full report: scripts/jh ats ${slug})`);
+} catch (e) {
+  console.log(`ATS report not computed: ${e.message}`);
+}
+console.log(`next: docs/workflows/tailor.md step 3 (foreground judgment) — then render:`);
+console.log(`  scripts/render-resume ${slug}`);
+await closeDb();

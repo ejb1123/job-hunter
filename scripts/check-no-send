@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// scripts/check-no-send — fail if anything in the repo could send mail.
+// NEVER SEND MAIL: the app drafts and
+// the user sends. Google's gmail.compose scope, which drafts need, also allows
+// sending, so the limit lives in code and this check guards it. It runs in
+// scripts/install-app before every build; a failure stops the install.
+//
+// Checks, over every code file in the repo (not node_modules, builds,
+// backups, run logs, or the frozen archive; markdown is prose and skipped):
+//   1. no send-like call: a Gmail send method or URL, a send/sendMail-style
+//      function, SMTP or a mail-sending package;
+//   2. only app/src/lib/gmail/gmail.mjs names the Gmail API host or the
+//      googleapis package;
+//   3. gmail.mjs allows exactly two writes, drafts.create and drafts.update,
+//      and its guard refuses everything else (checked by calling it).
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SELF = path.relative(ROOT, fileURLToPath(import.meta.url));
+const GMAIL = "app/src/lib/gmail/gmail.mjs";
+// The test stand-in answers for the Gmail host (it has no route that sends).
+const HOST_OK = new Set([GMAIL, "tests/mail/fake-gmail.mjs"]);
+const SKIP_DIRS = new Set(["node_modules", ".git", "backups", "runs", "out", "data", "index", "resume", ".secrets", "__pycache__"]);
+const CODE = /\.(m?js|cjs|jsx|ts|tsx|py|sh|json)$/;
+
+function* files(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.isDirectory()) {
+      if (SKIP_DIRS.has(e.name) || e.name.startsWith(".next")) continue;
+      yield* files(path.join(dir, e.name));
+    } else if (e.isFile()) {
+      const p = path.join(dir, e.name);
+      const rel = path.relative(ROOT, p);
+      const extless = rel.startsWith("scripts/") && !path.extname(e.name);
+      if (CODE.test(e.name) || extless) yield rel;
+    }
+  }
+}
+
+// Built from parts so this file does not match itself.
+const s = "se" + "nd";
+const SEND = [
+  [new RegExp(`\\b(?:messages|drafts)\\s*(?:\\.|\\/|\\[\\s*["'\`])\\s*${s}\\b`, "i"), "a Gmail " + s + " method or URL"],
+  [new RegExp(`\\b${s}(?:Mail|Email|Message|Draft)s?\\b`), "a " + s + "-mail style function"],
+  [new RegExp(`\\b${s}_(?:mail|email|message|draft)s?\\b`, "i"), "a " + s + "_mail style function"],
+  [new RegExp(`\\b(?:nodemailer|smtplib|smtp\\.gmail|sendgrid|mailgun|postmark)\\b`, "i"), "an SMTP or mail-sending package"],
+  [new RegExp(`/upload/gmail/v1/users/[^"'\`]*/(?:messages|drafts)/${s}`, "i"), "the Gmail upload " + s + " endpoint"],
+];
+const HOST = [/gmail\.googleapis\.com/, /\bgoogleapis\b(?!\.com\/auth\/)/];
+
+const problems = [];
+for (const rel of files(ROOT)) {
+  if (rel === SELF) continue;
+  const text = fs.readFileSync(path.join(ROOT, rel), "utf8");
+  const lines = text.split("\n");
+  lines.forEach((line, i) => {
+    for (const [re, what] of SEND) if (re.test(line)) problems.push(`${rel}:${i + 1}: ${what}: ${line.trim().slice(0, 140)}`);
+    if (!HOST_OK.has(rel)) {
+      for (const re of HOST) {
+        // the OAuth scope URLs (www.googleapis.com/auth/...) and the token endpoints are not the Gmail API
+        const stripped = line.replace(/https:\/\/www\.googleapis\.com\/auth\/[a-z.]+/g, "").replace(/oauth2\.googleapis\.com/g, "");
+        if (re.test(stripped)) {
+          problems.push(`${rel}:${i + 1}: names the Gmail API outside ${GMAIL}: ${line.trim().slice(0, 140)}`);
+          break;
+        }
+      }
+    }
+  });
+}
+
+// 3. The guard itself, exercised.
+const g = await import(path.join(ROOT, GMAIL));
+const names = g.WRITES.map((w) => w.name).sort().join(",");
+if (names !== "drafts.create,drafts.update") problems.push(`${GMAIL}: WRITES is [${names}], expected exactly drafts.create and drafts.update`);
+const refused = [
+  ["POST", `/users/me/messages/${s}`],
+  ["POST", `/users/me/drafts/${s}`],
+  ["POST", "/users/me/messages"],
+  ["POST", "/users/me/messages/import"],
+  ["POST", "/users/me/messages/abc/modify"],
+  ["POST", "/users/me/messages/abc/trash"],
+  ["DELETE", "/users/me/messages/abc"],
+  ["DELETE", "/users/me/drafts/abc"],
+  ["PUT", "/users/me/settings/vacation"],
+  ["POST", "/users/me/settings/filters"],
+];
+for (const [m, p] of refused) {
+  let ok = false;
+  try {
+    g.assertAllowed(m, p);
+  } catch {
+    ok = true;
+  }
+  if (!ok) problems.push(`${GMAIL}: assertAllowed lets ${m} ${p} through`);
+}
+for (const [m, p] of [["POST", "/users/me/drafts"], ["PUT", "/users/me/drafts/r123"], ["GET", "/users/me/messages/abc"]]) {
+  try {
+    g.assertAllowed(m, p);
+  } catch (e) {
+    problems.push(`${GMAIL}: assertAllowed refuses ${m} ${p}, which the app needs: ${e.message}`);
+  }
+}
+
+if (problems.length) {
+  console.error(`check-no-send: FAILED. This app must never send mail.\n${problems.map((p) => `  ${p}`).join("\n")}`);
+  process.exitCode = 1;
+} else {
+  console.log(`check-no-send: ok. No ${s} call anywhere; Gmail writes are drafts.create and drafts.update only.`);
+}

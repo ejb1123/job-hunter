@@ -1,0 +1,15 @@
+#!/usr/bin/env node
+// scripts/migrate [--status] — apply pending db/migrations/*.sql to the
+// database in DATABASE_URL (.env; default postgres://localhost:5432/jobhunter).
+import { migrate, pendingMigrations } from "../app/src/lib/db/migrate.mjs";
+import { databaseUrl, closeDb } from "../app/src/lib/db/pool.mjs";
+
+const target = databaseUrl().replace(/\/\/([^:@/]+)(:[^@/]*)?@/, "//$1@"); // never print a password
+if (process.argv.includes("--status")) {
+  const pending = await pendingMigrations();
+  console.log(`${target}: ${pending.length ? `pending: ${pending.join(", ")}` : "up to date"}`);
+} else {
+  const applied = await migrate({ log: (s) => console.log(s) });
+  console.log(`${target}: ${applied.length ? `${applied.length} migration(s) applied` : "already up to date"}`);
+}
+await closeDb();

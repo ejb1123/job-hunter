@@ -1,0 +1,584 @@
+#!/usr/bin/env node
+// scripts/scrape — fetch all configured job sources (watch companies, query
+// sources and filter terms live in Postgres; edit them under Settings in the
+// web app), normalize into the postings table, filter by track keywords +
+// location (home metro / remote-US), dedupe same company+title across
+// sources, track first_seen for posting age.
+// Idempotent: re-running updates last_seen, never duplicates.
+//
+// Usage: scripts/scrape [--source greenhouse|lever|ashby|workday|smartrecruiters|hn|remotive|themuse|usajobs|jobspy]
+//        scripts/scrape --source none            no network at all: dedupe + report only
+//        scripts/scrape --fixture rows.json      no network: run pre-fetched rows
+//                                                ([{uid, source, company, title, url, location,
+//                                                remote, posted_at, description_text}]) through
+//                                                the real filters and upsert — the offline way
+//                                                to test a filter change
+//
+// Enabled config is live config. Refuses to start while another scrape
+// run is in flight (two volleys double the load on every source).
+//
+// Endpoint/pagination/normalization patterns informed by
+// MadsLorentzen/ai-job-search (MIT) — see scripts/lib/http.mjs and html.mjs
+// for the directly adapted pieces.
+import fs from "node:fs";
+import { fetchJson, sleep } from "./lib/http.mjs";
+import { cleanHtml, decodeHtmlEntities } from "./lib/html.mjs";
+import {
+  loadSources, upsertPosting, dedupePostings, relinkPostings, postingCounts, q, closeDb,
+} from "./lib/common.mjs";
+import { buildSearches, runDriver, normalizeJob } from "./lib/jobspy.mjs";
+import { kwRegex, makeLocationFilter, hnHeader } from "./lib/location.mjs";
+
+const argOf = (flag) => {
+  const i = process.argv.indexOf(flag);
+  return i > -1 ? process.argv[i + 1] : null;
+};
+const fixture = argOf("--fixture");
+// A fixture run never touches the network, whatever else is on the command line.
+const onlySource = fixture ? "none" : argOf("--source");
+
+// One scrape at a time. JOBHUNTER_RUN_ID is this run's own registry id
+// when started through scripts/run.
+{
+  const others = (await q("SELECT id, pid FROM runs WHERE action = 'scrape' AND status = 'running' AND id <> $1",
+    [process.env.JOBHUNTER_RUN_ID ?? ""])).filter((r) => {
+    try { process.kill(r.pid, 0); return true; } catch { return false; }
+  });
+  if (others.length && onlySource !== "none") {
+    console.error(`another scrape is already running (${others.map((r) => r.id).join(", ")}) — not starting a second volley`);
+    await closeDb();
+    process.exit(1);
+  }
+}
+
+const cfg = await loadSources();
+
+// ---------- filters ----------
+
+const locationOk = makeLocationFilter(cfg.location);
+
+const EXCLUDE_RES = (cfg.title_exclude ?? []).map(kwRegex);
+const TRACK_RES = Object.fromEntries(
+  Object.entries(cfg.tracks).map(([id, tr]) => [id, tr.title_keywords.map(kwRegex)])
+);
+
+function trackMatch(text) {
+  const t = String(text ?? "").toLowerCase();
+  if (EXCLUDE_RES.some((re) => re.test(t))) return null;
+  const hits = Object.entries(TRACK_RES)
+    .filter(([, res]) => res.some((re) => re.test(t)))
+    .map(([id]) => id);
+  return hits.length ? hits.join(",") : null;
+}
+
+// ---------- upsert ----------
+
+const stats = {}; // source -> {fetched, kept, added, updated}
+const bump = (src, k, n = 1) => {
+  stats[src] ??= { fetched: 0, kept: 0, added: 0, updated: 0 };
+  stats[src][k] += n;
+};
+
+// Adapters call consider() synchronously while walking a payload; accepted
+// rows queue here and flush() writes them (upsertPosting: insert, or refresh
+// + last_seen; a URL already stored under another uid is skipped).
+const pending = [];
+function keep(p) {
+  // p: {uid, source, company, title, url, location, remote, posted_at, description_text, raw, track}
+  bump(p.source, "kept");
+  pending.push(p);
+}
+
+async function flush() {
+  for (const p of pending.splice(0)) {
+    const outcome = await upsertPosting(p);
+    if (outcome !== "skipped") bump(p.source, outcome);
+  }
+}
+
+function consider(p) {
+  bump(p.source, "fetched");
+  const track = trackMatch(p.trackText ?? p.title);
+  if (!track) return;
+  if (!locationOk(p.location, { isRemote: p.remote })) return;
+  keep({ ...p, track });
+}
+
+// ---------- per-company ATS boards ----------
+
+async function scrapeGreenhouse(name, slug) {
+  const body = await fetchJson(`https://boards-api.greenhouse.io/v1/boards/${slug}/jobs?content=true`);
+  if (!body) return console.warn(`  ! greenhouse board 404: ${slug}`);
+  for (const j of body.jobs ?? []) {
+    consider({
+      uid: `gh-${slug}-${j.id}`,
+      source: "greenhouse",
+      company: name,
+      title: j.title,
+      url: j.absolute_url,
+      location: [j.location?.name, ...(j.offices ?? []).map((o) => o?.name)].filter(Boolean).join("; "),
+      remote: /remote/i.test(j.location?.name ?? ""),
+      posted_at: j.first_published ?? j.updated_at ?? null,
+      description_text: cleanHtml(decodeHtmlEntities(j.content ?? "")),
+      raw: { id: j.id, departments: j.departments?.map((d) => d?.name) },
+    });
+  }
+}
+
+async function scrapeLever(name, slug) {
+  const body = await fetchJson(`https://api.lever.co/v0/postings/${slug}?mode=json`);
+  if (!body) return console.warn(`  ! lever board 404: ${slug}`);
+  for (const j of body) {
+    const lists = (j.lists ?? [])
+      .map((l) => `${l.text}:\n${cleanHtml(l.content) ?? ""}`)
+      .join("\n\n");
+    const loc = (j.categories?.allLocations ?? [j.categories?.location]).filter(Boolean).join("; ");
+    consider({
+      uid: `lv-${slug}-${String(j.id).slice(0, 8)}`,
+      source: "lever",
+      company: name,
+      title: j.text,
+      url: j.hostedUrl,
+      location: loc,
+      remote: j.workplaceType === "remote",
+      posted_at: j.createdAt ? new Date(j.createdAt).toISOString() : null,
+      description_text: [j.descriptionPlain, lists, j.additionalPlain].filter(Boolean).join("\n\n"),
+      raw: { id: j.id, country: j.country, workplaceType: j.workplaceType, team: j.categories?.team },
+    });
+  }
+}
+
+async function scrapeAshby(name, slug) {
+  const body = await fetchJson(
+    `https://api.ashbyhq.com/posting-api/job-board/${slug}?includeCompensation=true`
+  );
+  if (!body) return console.warn(`  ! ashby board 404: ${slug}`);
+  for (const j of body.jobs ?? []) {
+    if (j.isListed === false) continue;
+    const loc = [j.location, ...(j.secondaryLocations ?? []).map((s) => s?.location)]
+      .filter(Boolean).join("; ");
+    consider({
+      uid: `as-${slug}-${String(j.id).slice(0, 8)}`,
+      source: "ashby",
+      company: name,
+      title: j.title,
+      url: j.jobUrl ?? j.applyUrl,
+      location: loc,
+      remote: !!j.isRemote,
+      posted_at: j.publishedAt ?? null,
+      description_text: j.descriptionPlain ?? cleanHtml(j.descriptionHtml),
+      raw: { id: j.id, team: j.team, employmentType: j.employmentType,
+             compensation: j.compensation?.compensationTierSummary },
+    });
+  }
+}
+
+// Workday public boards. Shape verified live against a real tenant
+// (shown here as "acme"). The exact requests that worked:
+//
+//   curl -X POST 'https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/acme_external/jobs' \
+//     -H 'Content-Type: application/json' -H 'Accept: application/json' \
+//     -H 'User-Agent: Mozilla/5.0 ... Chrome/126.0.0.0 Safari/537.36' \
+//     --data '{"appliedFacets":{},"limit":2,"offset":0,"searchText":""}'
+//   -> {"total":491,"jobPostings":[{"title":...,"externalPath":"/job/Springfield-IL/
+//      Trainer--Specialist_181521-1","locationsText":"2 Locations",
+//      "postedOn":"Posted Today","bulletFields":["181521"]},...],"facets":[...]}
+//
+//   curl 'https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/acme_external/job/Springfield-IL/Trainer--Specialist_181521-1' \
+//     -H 'Accept: application/json' -H 'User-Agent: Mozilla/5.0 ...'
+//   -> {"jobPostingInfo":{"title","jobDescription"(HTML),"location":"Springfield, IL",
+//      "additionalLocations":["Charlotte, NC"],"postedOn","startDate":"2026-08-12",
+//      "timeType","jobReqId":"181521","externalUrl",...},...}
+//
+// Politeness (hard rules): one listing request per
+// tenant per run, paginated only to WORKDAY_CAP postings (limit=20 is the
+// cxs page size); details fetched only for title-track-matched postings;
+// a normal browser User-Agent carrying no personal data (nothing
+// user-identifying leaves the machine); existing daily scrape cadence is
+// the max frequency. Listing rows expose title + locationsText only (often
+// "2 Locations"), so the title filter runs first and the location filter
+// runs on the detail's real location list.
+const WORKDAY_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const WORKDAY_PAGE = 20; // cxs jobs endpoint page size
+const WORKDAY_CAP = 100; // politeness cap: newest-first, so daily runs catch new postings on big boards
+
+// Workday location strings vary by tenant: "Springfield, IL", "USA - Huntsville,
+// AL", "USA - IL - Springfield". Left raw, the "USA -" prefix satisfies the
+// word-bounded `usa` remote keyword and any US on-site posting rides the
+// remote path — the first live run admitted three out-of-radius
+// plants exactly that way. Normalize each element: drop
+// bare-country segments, and flip "ST - City" to "City, ST" so the metro
+// regexes ("springfield, il") can read it.
+function workdayLoc(s) {
+  const parts = String(s ?? "")
+    .split(/\s+-\s+/)
+    .map((p) => p.trim())
+    .filter((p) => p && !/^(usa?|united states( of america)?)$/i.test(p));
+  if (parts.length === 2 && /^[A-Z]{2}$/.test(parts[0])) return `${parts[1]}, ${parts[0]}`;
+  return parts.join(" - ");
+}
+
+async function scrapeWorkday(name, { tenant, host, site }) {
+  const cxs = `https://${tenant}.${host}.myworkdayjobs.com/wday/cxs/${tenant}/${site}`;
+  const headers = { "User-Agent": WORKDAY_UA };
+  const listed = [];
+  for (let offset = 0; offset < WORKDAY_CAP; offset += WORKDAY_PAGE) {
+    const page = await fetchJson(`${cxs}/jobs`, {
+      headers,
+      body: { appliedFacets: {}, limit: WORKDAY_PAGE, offset, searchText: "" },
+    });
+    if (!page) return console.warn(`  ! workday board 404: ${tenant}/${site}`);
+    listed.push(...(page.jobPostings ?? []));
+    if (offset + WORKDAY_PAGE >= Math.min(page.total ?? 0, WORKDAY_CAP)) break;
+    await sleep(600);
+  }
+  for (const jp of listed) {
+    if (!trackMatch(jp.title)) {
+      bump("workday", "fetched"); // consider() bumps the detailed ones
+      continue;
+    }
+    let info = {};
+    try {
+      info = (await fetchJson(`${cxs}${jp.externalPath}`, { headers }))?.jobPostingInfo ?? {};
+    } catch (e) {
+      console.warn(`  ! workday detail failed (${tenant}${jp.externalPath}): ${e.message}`);
+    }
+    await sleep(400);
+    const loc = [info.location, ...(info.additionalLocations ?? [])]
+      .filter(Boolean).map(workdayLoc).filter(Boolean).join("; ");
+    const reqId = info.jobReqId ?? jp.bulletFields?.[0] ?? jp.externalPath?.split("_").pop();
+    consider({
+      uid: `wd-${tenant}-${reqId}`,
+      source: "workday",
+      company: name,
+      title: jp.title,
+      url:
+        info.externalUrl ??
+        `https://${tenant}.${host}.myworkdayjobs.com/en-US/${site}${jp.externalPath}`,
+      location: loc || workdayLoc(jp.locationsText) || "",
+      remote: /\bremote\b/i.test(`${loc} ${jp.locationsText ?? ""} ${jp.title}`),
+      posted_at: info.startDate ?? null,
+      description_text: cleanHtml(decodeHtmlEntities(info.jobDescription ?? "")),
+      raw: { jobReqId: info.jobReqId, timeType: info.timeType,
+             postedOn: jp.postedOn, locationsText: jp.locationsText },
+    });
+  }
+}
+
+// SmartRecruiters public postings API. No key, plain GET, verified live per company:
+//
+//   curl -s "https://api.smartrecruiters.com/v1/companies/AcmeCo/postings?limit=3"
+//   -> {"offset":0,"limit":3,"totalFound":4,"content":[{"id":"744000078754975",
+//      "name":"Warehouse Associate","company":{"name":"AcmeCo"},
+//      "location":{"city":"Romeoville","region":"IL","country":"us","remote":false},
+//      "releasedDate":...},...]}
+//   curl -s "https://api.smartrecruiters.com/v1/companies/ExampleCo/postings/744000143092859"
+//   -> {"postingUrl":"https://jobs.smartrecruiters.com/ExampleCo/744000143092859-...",
+//      "jobAd":{"sections":{"jobDescription":{"title","text"(HTML)},
+//      "qualifications":{...},"additionalInformation":{...}}},...}
+//
+// The API answers HTTP 200 + totalFound:0 for ANY
+// company id, including garbage — a 0-posting board proves nothing about
+// identity, so new ids are admitted under Settings, Sources only after eyeballing
+// real payload rows. The list payload carries a structured country
+// code — non-US postings are dropped on it BEFORE the string filters (the
+// filter grammar only knows US metro tokens and a foreign-marker blocklist,
+// and blocklists are incomplete by default: a remote-flagged Riyadh posting
+// would sail through the marker list). Details are fetched only for rows
+// that pass both the title-track and location filters, same politeness
+// shape as Workday.
+const SR_PAGE = 100; // documented max page size
+const SR_CAP = 500;  // politeness cap per company per run (biggest verified board: 498)
+
+function srLoc(loc) {
+  // Structured city/region -> "City, ST" / "City, CALIFORNIA" (the metro
+  // regexes accept spelled-out states); remote-flagged rows keep whatever
+  // city SR lists — locationOk takes remoteness from the flag.
+  return [loc?.city, loc?.region].map((s) => String(s ?? "").trim()).filter(Boolean).join(", ");
+}
+
+async function scrapeSmartRecruiters(name, companyId) {
+  const base = `https://api.smartrecruiters.com/v1/companies/${companyId}/postings`;
+  const listed = [];
+  for (let offset = 0, total = Infinity; offset < Math.min(total, SR_CAP); offset += SR_PAGE) {
+    const page = await fetchJson(`${base}?limit=${SR_PAGE}&offset=${offset}`);
+    if (!page) return console.warn(`  ! smartrecruiters company 404: ${companyId}`);
+    total = page.totalFound ?? 0;
+    listed.push(...(page.content ?? []));
+    if (offset + SR_PAGE < Math.min(total, SR_CAP)) await sleep(400);
+  }
+  for (const p of listed) {
+    const loc = srLoc(p.location);
+    const usPosting = String(p.location?.country ?? "").toLowerCase() === "us";
+    const remote = !!p.location?.remote;
+    if (!usPosting || !trackMatch(p.name) || !locationOk(loc, { isRemote: remote })) {
+      bump("smartrecruiters", "fetched"); // consider() bumps the detailed ones
+      continue;
+    }
+    let detail = null;
+    try {
+      detail = await fetchJson(`${base}/${p.id}`);
+    } catch (e) {
+      console.warn(`  ! smartrecruiters detail failed (${companyId}/${p.id}): ${e.message}`);
+    }
+    await sleep(400);
+    const sections = detail?.jobAd?.sections ?? {};
+    const description = ["jobDescription", "qualifications", "additionalInformation"]
+      .map((k) => sections[k])
+      .filter((s) => s?.text)
+      .map((s) => `${s.title ?? ""}\n${cleanHtml(decodeHtmlEntities(s.text)) ?? ""}`)
+      .join("\n\n");
+    consider({
+      uid: `sr-${companyId}-${p.id}`,
+      source: "smartrecruiters",
+      company: name,
+      title: p.name,
+      url: detail?.postingUrl ?? `https://jobs.smartrecruiters.com/${companyId}/${p.id}`,
+      location: loc,
+      remote,
+      posted_at: p.releasedDate ?? null,
+      description_text: description || null,
+      raw: { id: p.id, refNumber: detail?.refNumber, department: p.department?.label,
+             experienceLevel: p.experienceLevel?.label, hybrid: p.location?.hybrid },
+    });
+  }
+}
+
+// ---------- JobSpy sidecar (LinkedIn + Indeed) ----------
+// Config-gated by the `jobspy` source row
+// (Settings → Sources), personal-use caps, fail-soft per site — Indeed must never be
+// load-bearing. Transport/normalization live in scripts/lib/jobspy.mjs; the
+// rows feed the SAME consider() -> keywords -> location -> keep() pipeline
+// as every other source (no parallel path).
+
+async function scrapeJobspy() {
+  const jcfg = cfg.jobspy ?? {};
+  const { sites, searches } = buildSearches(jcfg);
+  if (!searches.length) return console.warn("  ! jobspy: no sites enabled / no searches configured");
+  console.log(`  ${searches.length} searches x [${sites.join(", ")}], results_wanted=${searches[0].results_wanted}, hours_old=${searches[0].hours_old}`);
+  const { results, error } = await runDriver({
+    searches,
+    sleep_seconds: jcfg.sleep_seconds ?? 8,
+  });
+  if (error) console.warn(`  ! jobspy sidecar degraded: ${error}`);
+  // Staffing-agency noise control: word-bounded company excludes,
+  // populated only from eyeballed admitted rows, never speculatively.
+  const companyExcl = (jcfg.company_exclude ?? []).map((k) => kwRegex(String(k).toLowerCase()));
+  const perSite = {};
+  const seen = new Set(); // same job returned by several searches: first one wins
+  for (const r of results) {
+    perSite[r.site] ??= { ok: 0, failed: 0, jobs: 0 };
+    if (!r.ok) {
+      perSite[r.site].failed++;
+      console.warn(`  ! jobspy ${r.site} search ${r.search} failed (continuing): ${r.error}`);
+      continue;
+    }
+    perSite[r.site].ok++;
+    perSite[r.site].jobs += r.count;
+    for (const job of r.jobs ?? []) {
+      const p = normalizeJob(job, searches[r.search]?.search_term);
+      if (!p || seen.has(p.uid)) continue;
+      seen.add(p.uid);
+      if (companyExcl.some((re) => re.test(p.company.toLowerCase()))) {
+        bump(p.source, "fetched"); // counted, never admitted
+        continue;
+      }
+      consider(p);
+    }
+  }
+  for (const [site, s] of Object.entries(perSite)) {
+    console.log(`  ${site}: ${s.ok} searches ok, ${s.failed} failed, ${s.jobs} rows returned`);
+  }
+}
+
+// ---------- query sources ----------
+
+async function scrapeHn() {
+  const search = await fetchJson(
+    "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=10"
+  );
+  const story = (search?.hits ?? []).find((h) => /who is hiring/i.test(h.title));
+  if (!story) return console.warn("  ! no Who-is-Hiring story found");
+  console.log(`  thread: ${story.title}`);
+  const item = await fetchJson(`https://hn.algolia.com/api/v1/items/${story.objectID}`);
+  for (const c of item?.children ?? []) {
+    if (!c?.text) continue;
+    const text = cleanHtml(c.text) ?? "";
+    const firstLine = text.split("\n")[0] ?? "";
+    const company = firstLine.split("|")[0].trim().slice(0, 60) || c.author;
+    // Track keywords are matched against the whole comment; location rules
+    // only against the header fields (see hnHeader).
+    const header = hnHeader(firstLine);
+    consider({
+      uid: `hn-${c.id}`,
+      source: "hn",
+      company,
+      title: firstLine.slice(0, 120) || "(untitled HN post)",
+      trackText: text,
+      url: `https://news.ycombinator.com/item?id=${c.id}`,
+      location: header,
+      remote: false, // header's own "REMOTE (US)" field is judged by locationOk
+
+      posted_at: c.created_at ?? null,
+      description_text: text,
+      raw: { author: c.author, story: story.title },
+    });
+  }
+}
+
+async function scrapeRemotive() {
+  for (const q of cfg.query_sources.remotive.searches ?? []) {
+    const body = await fetchJson(
+      `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(q)}`
+    );
+    for (const j of body?.jobs ?? []) {
+      consider({
+        uid: `rm-${j.id}`,
+        source: "remotive",
+        company: j.company_name,
+        title: j.title,
+        url: j.url,
+        location: j.candidate_required_location || "Remote",
+        remote: true,
+        posted_at: j.publication_date ?? null,
+        description_text: cleanHtml(j.description),
+        raw: { category: j.category, salary: j.salary || null, search: q },
+      });
+    }
+    await sleep(800); // Remotive asks for low request frequency
+  }
+}
+
+async function scrapeMuse() {
+  const mcfg = cfg.query_sources.themuse;
+  for (const cat of mcfg.categories ?? []) {
+    for (let page = 1; page <= (mcfg.pages ?? 5); page++) {
+      const body = await fetchJson(
+        `https://www.themuse.com/api/public/jobs?page=${page}&category=${encodeURIComponent(cat)}`
+      );
+      for (const j of body?.results ?? []) {
+        const locs = (j.locations ?? []).map((l) => l.name).join("; ");
+        consider({
+          uid: `ms-${j.id}`,
+          source: "themuse",
+          company: j.company?.name ?? "?",
+          title: j.name,
+          url: j.refs?.landing_page,
+          location: locs,
+          remote: /flexible|remote/i.test(locs),
+          posted_at: j.publication_date ?? null,
+          description_text: cleanHtml(j.contents),
+          raw: { levels: (j.levels ?? []).map((l) => l.name), category: cat },
+        });
+      }
+      if (page >= (body?.page_count ?? 0)) break;
+      await sleep(400);
+    }
+  }
+}
+
+async function scrapeUsajobs() {
+  const key = process.env.USAJOBS_API_KEY;
+  const ua = process.env.USAJOBS_USER_AGENT || "job-hunter"; // USAJOBS asks for the email the key was issued to
+  const ucfg = cfg.query_sources.usajobs;
+  if (!key) {
+    console.warn(
+      "  ! USAJOBS skipped: /api/search requires a free key (verified: 401 without one).\n" +
+      "    Get one at https://developer.usajobs.gov/apirequest/ then:\n" +
+      "      export USAJOBS_API_KEY=...   # and USAJOBS_USER_AGENT=<the email the key was issued to>\n" +
+      "    and re-run scripts/scrape."
+    );
+    return;
+  }
+  const headers = { "Authorization-Key": key, "User-Agent": ua, Host: "data.usajobs.gov" };
+  for (const kw of ucfg.keywords ?? []) {
+    const variants = [
+      `Keyword=${encodeURIComponent(kw)}&LocationName=${encodeURIComponent(ucfg.location_name)}&Radius=${ucfg.radius_miles ?? 50}`,
+      ...(ucfg.include_remote ? [`Keyword=${encodeURIComponent(kw)}&RemoteIndicator=True`] : []),
+    ];
+    for (const qs of variants) {
+      const body = await fetchJson(`https://data.usajobs.gov/api/search?${qs}&ResultsPerPage=100`, { headers });
+      for (const it of body?.SearchResult?.SearchResultItems ?? []) {
+        const d = it.MatchedObjectDescriptor ?? {};
+        // PositionLocationDisplay collapses multi-duty-station postings to
+        // "Multiple Locations", which the metro filter rejects even when
+        // a metro city is among the duty stations (every relevant posting from
+        // a radius query displayed \"Multiple Locations\" and was wrongly dropped). Use
+        // the PositionLocation array, which lists the actual cities.
+        const locations = (d.PositionLocation ?? []).map((l) => l?.LocationName).filter(Boolean).join("; ");
+        consider({
+          uid: `us-${it.MatchedObjectId}`,
+          source: "usajobs",
+          company: d.OrganizationName ?? "US Government",
+          title: d.PositionTitle ?? "?",
+          url: d.PositionURI,
+          location: locations || (d.PositionLocationDisplay ?? ""),
+          remote: d.UserArea?.Details?.RemoteIndicator === true ||
+            /remote/i.test(d.PositionLocationDisplay ?? ""),
+          posted_at: d.PublicationStartDate ?? null,
+          description_text: [d.UserArea?.Details?.JobSummary, d.QualificationSummary]
+            .filter(Boolean).join("\n\n"),
+          raw: { grade: d.JobGrade?.map((g) => g?.Code), salary: d.PositionRemuneration },
+        });
+      }
+      await sleep(500);
+    }
+  }
+}
+
+// ---------- run ----------
+
+const t0 = Date.now();
+const want = (s) => !onlySource || onlySource === s;
+
+if (want("greenhouse") || want("lever") || want("ashby") || want("workday") || want("smartrecruiters")) {
+  for (const c of cfg.watch_companies ?? []) {
+    if (!want(c.ats)) continue;
+    console.log(`${c.ats}:${c.slug ?? `${c.tenant}/${c.site}`} (${c.name})`);
+    try {
+      if (c.ats === "greenhouse") await scrapeGreenhouse(c.name, c.slug);
+      else if (c.ats === "lever") await scrapeLever(c.name, c.slug);
+      else if (c.ats === "ashby") await scrapeAshby(c.name, c.slug);
+      else if (c.ats === "workday") await scrapeWorkday(c.name, c);
+      else if (c.ats === "smartrecruiters") await scrapeSmartRecruiters(c.name, c.slug);
+    } catch (e) {
+      console.warn(`  ! ${c.slug ?? c.tenant} failed: ${e.message}`);
+    }
+    await flush();
+    await sleep(350); // be a polite client
+  }
+}
+const qs = cfg.query_sources ?? {};
+if (want("hn") && qs.hn_who_is_hiring?.enabled) { console.log("hn who-is-hiring"); await scrapeHn().catch((e) => console.warn(`  ! hn failed: ${e.message}`)); }
+if (want("remotive") && qs.remotive?.enabled) { console.log("remotive"); await scrapeRemotive().catch((e) => console.warn(`  ! remotive failed: ${e.message}`)); }
+if (want("themuse") && qs.themuse?.enabled) { console.log("themuse"); await scrapeMuse().catch((e) => console.warn(`  ! themuse failed: ${e.message}`)); }
+if (want("usajobs") && qs.usajobs?.enabled) { console.log("usajobs"); await scrapeUsajobs().catch((e) => console.warn(`  ! usajobs failed: ${e.message}`)); }
+if (want("jobspy") && Object.values(cfg.jobspy?.sites ?? {}).some(Boolean)) {
+  console.log("jobspy (linkedin/indeed sidecar)");
+  // Fail-soft by contract: any sidecar-level throw degrades to zero rows.
+  await scrapeJobspy().catch((e) => console.warn(`  ! jobspy failed (continuing): ${e.message}`));
+}
+
+await flush();
+
+if (fixture) {
+  const rows = JSON.parse(fs.readFileSync(fixture, "utf8"));
+  console.log(`fixture: ${rows.length} pre-fetched rows from ${fixture} (no network)`);
+  for (const r of rows) consider(r);
+  await flush();
+}
+
+// Cross-source duplicates: recomputed from scratch each run (idempotent).
+const dups = await dedupePostings();
+await relinkPostings();
+
+console.log("\n== scrape report ==");
+for (const [src, st] of Object.entries(stats)) {
+  console.log(`${src.padEnd(11)} fetched=${st.fetched}  matched=${st.kept}  new=${st.added}  updated=${st.updated}`);
+}
+const totals = await postingCounts();
+console.log(`\npostings: ${totals.total} (${dups} cross-source duplicates hidden, ${totals.dismissed} dismissed)`);
+console.log(`posted within 7 days: ${totals.fresh}`);
+console.log(`done in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+await closeDb();

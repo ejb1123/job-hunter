@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+// scripts/render-resume — resume markdown (from the database) -> Typst ->
+// PDF, gated on the pdftotext extraction check, with the
+// output registered in generated_files.
+//
+//   scripts/render-resume <application-slug>     the application's tailored resume
+//        -> out/applications/<slug>/<Your-Name>-Resume-<Company>.pdf
+//           (recruiters see the filename: it carries the profile name and the company,
+//           or just Resume-<Company>.pdf while the profile has no name;
+//           rendering fails rather than fall back to a generic resume.pdf)
+//   scripts/render-resume --variant <id>         one track variant -> out/<id>.pdf
+//   scripts/render-resume --variants             every track variant (also the default with no args)
+//   options: --template NAME (templates/NAME.typ)   --png [--ppi N]
+//
+// The parsing, Typst emission and every extraction check live in
+// scripts/lib/render_resume.py (unchanged pipeline); this wrapper checks the
+// markdown out of Postgres into the output directory, runs it, and records
+// each PDF with its page count and the gate's per-check results. A PDF whose
+// gate failed is still registered — flagged checks_passed = false — so the
+// app shows it as FAILED instead of hiding it.
+//
+// An application render ends with its ATS report (scripts/lib/ats.mjs): the
+// PDF just written is read back the way an ATS reads it, and the headline
+// goes in the run log. A report problem never fails the render.
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  ROOT, OUT, appOutDir, closeDb, getApplication, getProfile, getVariant, listVariants, registerFile,
+} from "./lib/common.mjs";
+import { applicationReport, headline } from "./lib/ats.mjs";
+
+const args = process.argv.slice(2);
+const opt = (name) => {
+  const i = args.indexOf(name);
+  return i > -1 ? args[i + 1] : null;
+};
+const valueFlags = new Set(["--variant", "--template", "--ppi"]);
+const positional = args.filter((a, i) => !a.startsWith("--") && !valueFlags.has(args[i - 1]));
+const passthrough = [
+  ...(opt("--template") ? ["--template", opt("--template")] : []),
+  ...(args.includes("--png") ? ["--png"] : []),
+  ...(opt("--ppi") ? ["--ppi", opt("--ppi")] : []),
+];
+const RENDERER = path.join(ROOT, "scripts", "lib", "render_resume.py");
+const rel = (p) => path.relative(ROOT, p);
+
+async function fail(msg) {
+  console.error(msg);
+  await closeDb();
+  process.exit(1);
+}
+
+/** Run the Python renderer on one working copy; returns its result record. */
+function renderFile(md, outDir, extra) {
+  const jsonPath = path.join(outDir, `.render-result-${process.pid}.json`);
+  const res = spawnSync(
+    "uv",
+    ["run", "--quiet", "--script", RENDERER, md, "--out-dir", outDir, "--json", jsonPath, ...extra, ...passthrough],
+    { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] }
+  );
+  let result = null;
+  try {
+    result = JSON.parse(fs.readFileSync(jsonPath, "utf8"))[0];
+    fs.rmSync(jsonPath);
+  } catch {
+    /* renderer died before writing results */
+  }
+  if (res.error) console.error(`could not start the renderer (is uv on PATH?): ${res.error.message}`);
+  return { status: res.status ?? 1, result };
+}
+
+async function register(result, owner) {
+  if (!result || !fs.existsSync(result.pdf)) return;
+  await registerFile({ ...owner, kind: "resume_pdf", relPath: rel(result.pdf), pages: result.pages, checks: result.checks });
+  if (fs.existsSync(result.typ)) await registerFile({ ...owner, kind: "typst_source", relPath: rel(result.typ) });
+}
+
+let exit = 0;
+
+if (positional.length) {
+  // ---- application mode ----
+  for (const slug of positional) {
+    const app = await getApplication(slug);
+    if (!app) await fail(`no application "${slug}"`);
+    if (!app.doc.resume) await fail(`application ${slug} has no resume draft — run: scripts/tailor ${slug}`);
+    const compSlug = (String(app.posting.company ?? "").match(/[A-Za-z0-9]+/g) ?? []).join("-");
+    if (!compSlug) {
+      await fail(
+        `application ${slug} has no company — the output filename must be company-specific ` +
+          "(<Your-Name>-Resume-<Company>.pdf), never a generic resume.pdf a recruiter can't attribute."
+      );
+    }
+    const outDir = appOutDir(slug);
+    fs.mkdirSync(outDir, { recursive: true });
+    const md = path.join(outDir, "resume.md"); // working copy of the database document
+    fs.writeFileSync(md, app.doc.resume.content);
+    const nameSlug = (String((await getProfile())?.name ?? "").match(/[A-Za-z0-9]+/g) ?? []).join("-");
+    const { status, result } = renderFile(md, outDir, ["--stem", `${nameSlug ? `${nameSlug}-` : ""}Resume-${compSlug}`, "--app"]);
+    await register(result, { application_slug: slug });
+    if (status !== 0) exit = 1;
+    try {
+      const r = await applicationReport(await getApplication(slug));
+      console.log(`\nATS: ${headline(r)}`);
+      for (const i of r.report.parse.items.filter((x) => x.status !== "pass")) console.log(`  ${i.status.toUpperCase()}  ${i.label}: ${i.detail}`);
+      for (const m of r.report.missing.supported.filter((x) => x.class === "must")) {
+        console.log(`  missing must-have the bank backs: ${m.label} (${m.entries.map((e) => e.id).join(", ")})`);
+      }
+      for (const w of r.report.typos.words) console.log(`  likely typo: ${w.word}`);
+      console.log(`  full report: scripts/jh ats ${slug}  (web: /applications/${slug}#ats)`);
+    } catch (e) {
+      console.log(`\nATS report not computed: ${e.message}`);
+    }
+  }
+} else {
+  // ---- track variants ----
+  const one = opt("--variant");
+  const ids = one ? [one] : (await listVariants()).map((v) => v.id);
+  if (!ids.length) await fail("no resume variants in the database");
+  fs.mkdirSync(OUT, { recursive: true });
+  for (const id of ids) {
+    const variant = await getVariant(id);
+    if (!variant) await fail(`no resume variant "${id}"`);
+    const md = path.join(OUT, `${id}.md`); // working copy of the database row
+    fs.writeFileSync(md, variant.content);
+    const { status, result } = renderFile(md, OUT, []);
+    await register(result, { variant_id: id });
+    if (status !== 0) exit = 1;
+  }
+}
+
+await closeDb();
+process.exit(exit);

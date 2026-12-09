@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+// scripts/gmail-auth [--client <downloaded.json>] [--account <email>] | --disconnect
+// Connect the app to the user's PERSONAL Gmail (docs/gmail-setup.md): the
+// installed-app OAuth flow with a loopback redirect on 127.0.0.1 and PKCE.
+// Opens the browser, waits for Google to redirect back, stores the login in
+// .secrets/gmail-token.json (0600, gitignored, never in Postgres).
+//
+//   scripts/gmail-auth --client ~/Downloads/client_secret_XXXX.json
+//                         first time: copies the Desktop client JSON into
+//                         .secrets/gmail-client.json, then signs in
+//   scripts/gmail-auth    sign in again (after "Gmail needs reconnecting")
+//   scripts/gmail-auth --disconnect
+//                         revoke the login at Google and delete the token file
+//
+// Only the address on the profile (Settings, Automation & profile) is
+// accepted: a login for any other account is revoked on the spot and not
+// saved. Work mail is never touched. Scopes: gmail.readonly + gmail.compose
+// (drafts); the app never sends (scripts/check-no-send).
+import fs from "node:fs";
+import http from "node:http";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { closeDb, getProfile, getMailState, updateMailState } from "./lib/common.mjs";
+import {
+  SCOPES, loadClient, clientPath, secretsDir, saveToken, deleteToken, loadToken, pkcePair, authUrl, exchangeCode, revokeToken,
+} from "../app/src/lib/gmail/oauth.mjs";
+import { createGmail } from "../app/src/lib/gmail/gmail.mjs";
+
+const args = process.argv.slice(2);
+const opt = (n) => {
+  const i = args.indexOf(n);
+  return i > -1 ? args[i + 1] : undefined;
+};
+const die = (msg, code = 1) => {
+  console.error(msg);
+  process.exitCode = code;
+};
+
+async function main() {
+  if (args.includes("--disconnect")) {
+    const tok = loadToken();
+    if (tok?.refresh_token) {
+      const ok = await revokeToken(tok.refresh_token).catch(() => false);
+      console.log(ok ? "revoked the login at Google" : "Google did not confirm the revoke (it may already be revoked); deleting the local token anyway");
+    }
+    console.log(deleteToken() ? "deleted .secrets/gmail-token.json" : "no token file to delete");
+    await updateMailState({ status: "not_connected", status_detail: "disconnected", history_id: null, token_mtime: null });
+    return;
+  }
+
+  if (opt("--client")) {
+    const src = opt("--client");
+    const j = JSON.parse(fs.readFileSync(src, "utf8"));
+    if (!(j.installed ?? j.web)?.client_id) return die(`${src} is not an OAuth client JSON (no client_id). Download it from Google Auth Platform, Clients.`);
+    if (!j.installed) console.warn("warning: this is not a Desktop app client (no \"installed\" key); the loopback sign-in may be refused. See docs/gmail-setup.md.");
+    fs.mkdirSync(secretsDir(), { recursive: true, mode: 0o700 });
+    fs.chmodSync(secretsDir(), 0o700);
+    fs.writeFileSync(clientPath(), JSON.stringify(j, null, 2) + "\n", { mode: 0o600 });
+    fs.chmodSync(clientPath(), 0o600);
+    console.log(`saved the OAuth client to ${clientPath()} (0600). You can delete the copy in Downloads.`);
+  }
+  const client = loadClient();
+  if (!client) return die(`No OAuth client at ${clientPath()}. Run: scripts/gmail-auth --client <the JSON you downloaded> (docs/gmail-setup.md)`);
+
+  const profile = await getProfile();
+  const expected = String(opt("--account") ?? profile?.email ?? "").toLowerCase();
+  if (!expected) return die("No personal email on the profile (Settings, Automation & profile). Set it first, or pass --account <your personal gmail>.");
+
+  const { verifier, challenge } = pkcePair();
+  const state = crypto.randomBytes(16).toString("hex");
+  const server = http.createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const redirect_uri = `http://127.0.0.1:${server.address().port}/`;
+  const url = authUrl({ client_id: client.client_id, redirect_uri, state, code_challenge: challenge, login_hint: expected });
+
+  const got = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("no answer from the browser within 5 minutes; run scripts/gmail-auth again")), 5 * 60_000);
+    server.on("request", (req, res) => {
+      const u = new URL(req.url, redirect_uri);
+      if (u.pathname !== "/") {
+        res.writeHead(404).end();
+        return;
+      }
+      const page = (title, text) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><meta charset="utf-8"><title>${title}</title><body style="font:16px system-ui;margin:3rem"><h1>${title}</h1><p>${text}</p>`);
+      };
+      if (u.searchParams.get("state") !== state) {
+        page("Sign-in refused", "The answer did not match this sign-in (state mismatch). Run scripts/gmail-auth again.");
+        return;
+      }
+      clearTimeout(timer);
+      if (u.searchParams.get("error")) {
+        page("Sign-in cancelled", `Google said: ${u.searchParams.get("error")}. Nothing was saved.`);
+        reject(new Error(`Google returned ${u.searchParams.get("error")}`));
+        return;
+      }
+      page("job-hunter is connected", "You can close this tab and go back to the terminal.");
+      resolve(u.searchParams.get("code"));
+    });
+  });
+
+  console.log(`Opening your browser to sign in as ${expected}.\nIf it does not open, paste this URL into the browser where you use that account:\n\n${url}\n`);
+  spawn("open", [url], { stdio: "ignore", detached: true }).unref();
+  let code;
+  try {
+    code = await got;
+  } finally {
+    server.close();
+  }
+
+  const tok = await exchangeCode({ client, code, verifier, redirect_uri });
+  const granted = String(tok.scope ?? "").split(/\s+/);
+  const missing = SCOPES.filter((s) => !granted.includes(s));
+  saveToken({
+    refresh_token: tok.refresh_token,
+    access_token: tok.access_token,
+    expiry: new Date(Date.now() + (Number(tok.expires_in) || 3600) * 1000).toISOString(),
+    scope: tok.scope,
+    created_at: new Date().toISOString(),
+  });
+  // Which account did Google sign in? Only the personal one is kept.
+  const me = await createGmail().profile();
+  const email = String(me.emailAddress ?? "").toLowerCase();
+  if (email !== expected) {
+    await revokeToken(tok.refresh_token).catch(() => false);
+    deleteToken();
+    return die(`Signed in as ${email}, not ${expected}. That login was revoked and not saved. Sign in with your personal account.`);
+  }
+  saveToken({ ...loadToken(), email });
+  const prev = await getMailState();
+  await updateMailState({
+    email,
+    scopes: granted,
+    status: missing.length ? "error" : "ok",
+    status_detail: missing.length ? `missing permission: ${missing.join(", ")}. Run scripts/gmail-auth again and tick every box.` : "connected; first check not run yet",
+    token_mtime: null,
+    ...(prev?.email && prev.email !== email ? { history_id: null } : {}),
+  });
+  if (missing.length) return die(`Connected as ${email}, but Google did not grant: ${missing.join(", ")}. Run scripts/gmail-auth again and tick every permission on the consent screen.`);
+  console.log(`Connected as ${email}. Token saved to .secrets/gmail-token.json (0600).`);
+  console.log("Next: scripts/mail-sync   (first pass: the last 30 days)");
+  console.log("Then: scripts/install-mail   (checks every 30 minutes)");
+}
+
+try {
+  await main();
+} catch (e) {
+  die(`gmail-auth: ${e.message}`);
+} finally {
+  await closeDb();
+}

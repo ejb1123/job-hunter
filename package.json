@@ -1,0 +1,19 @@
+{
+  "name": "job-hunter",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix app run dev",
+    "build": "npm --prefix app run build",
+    "start": "npm --prefix app run start",
+    "migrate": "scripts/migrate",
+    "render": "scripts/render-resume",
+    "scrape": "scripts/scrape",
+    "autopilot": "scripts/autopilot",
+    "run-action": "scripts/run",
+    "jh": "scripts/jh"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.12"
+  }
+}

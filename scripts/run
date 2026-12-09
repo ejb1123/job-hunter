@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+// scripts/run <action> [arg] [passthrough...] — start a pipeline action as a
+// tracked run: registers it in the `runs` table, detaches a wrapper that
+// executes the real command with all output captured, prints the run id, and
+// returns immediately. The app's POST /api/actions/* routes call this;
+// `scripts/run` also works by hand for the same audit trail.
+//
+// The log streams to runs/<id>/log.txt while the run is live (that file is
+// what the UI tails) and is copied into the run's row when it ends, so the
+// registry itself lives in Postgres.
+//
+//   scripts/run scrape
+//   scripts/run score <uid>          (recompute-only when a worksheet
+//                                     exists — a fresh score would clobber
+//                                     hand/headless adjudications)
+//   scripts/run promote <uid>
+//   scripts/run tailor <slug>
+//   scripts/run render <slug>        (application resume PDF)
+//   scripts/run render-letter <slug> (application cover-letter PDF)
+//   scripts/run render-variant <id>  (a track resume variant; "all" = every one)
+//   scripts/run adjudicate <uid> [--first-only]                   (headless)
+//   scripts/run draft-resume <slug>                               (headless)
+//   scripts/run cover-letter <slug>                               (headless)
+//   scripts/run audit <slug>                                      (headless)
+//   scripts/run autopilot
+//   scripts/run ats <slug|uid>       (the ATS report: an application's tailored
+//                                     resume, or a posting against each base variant)
+//   scripts/run mail                 (one Gmail pass: Today's "Check mail now")
+//
+// Never runs git. Passthrough flags are CLI-only; the web API sends exactly
+// <action> and one id.
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  ROOT, ID_RE, one, closeDb, newRunId, createRun, updateRun, runsDir, runLogPath,
+} from "./lib/common.mjs";
+
+const SELF = fileURLToPath(import.meta.url);
+const SCRIPTS = path.join(ROOT, "scripts");
+const MAX_STORED_LOG = 2_000_000; // characters kept in the runs row (the tail)
+
+async function commandFor(action, arg, extra) {
+  const need = (kind) => {
+    if (!arg || !ID_RE.test(arg) || arg.includes("..")) {
+      console.error(`action "${action}" needs a valid ${kind}`);
+      process.exit(1);
+    }
+  };
+  switch (action) {
+    case "scrape":
+      return [path.join(SCRIPTS, "scrape"), ...extra];
+    case "score": {
+      need("posting uid");
+      const scored = await one("SELECT 1 AS x FROM worksheets WHERE uid = $1", [arg]);
+      return scored
+        ? [path.join(SCRIPTS, "score-posting"), arg, "--recompute"]
+        : [path.join(SCRIPTS, "score-posting"), arg];
+    }
+    case "promote":
+      need("posting uid");
+      return [path.join(SCRIPTS, "promote"), arg];
+    case "tailor":
+      need("application slug");
+      return [path.join(SCRIPTS, "tailor"), arg]; // never --force from here
+    case "render":
+      need("application slug");
+      return [path.join(SCRIPTS, "render-resume"), arg];
+    case "render-letter":
+      need("application slug");
+      return [path.join(SCRIPTS, "render-letter"), arg];
+    case "render-variant":
+      need("resume variant id");
+      return arg === "all"
+        ? [path.join(SCRIPTS, "render-resume"), "--variants"]
+        : [path.join(SCRIPTS, "render-resume"), "--variant", arg];
+    case "adjudicate":
+      need("posting uid");
+      return [path.join(SCRIPTS, "headless"), "adjudicate", arg, ...extra];
+    case "draft-resume":
+    case "cover-letter":
+    case "audit":
+      need("application slug");
+      return [path.join(SCRIPTS, "headless"), action, arg, ...extra];
+    case "autopilot":
+      return [path.join(SCRIPTS, "autopilot"), ...extra];
+    case "ats":
+      need("application slug or posting uid");
+      return [path.join(SCRIPTS, "ats"), arg, "--force", ...extra];
+    case "mail":
+      return [path.join(SCRIPTS, "mail-sync"), ...extra];
+    default:
+      console.error(
+        `unknown action "${action}" — known: scrape score promote tailor render render-letter render-variant adjudicate draft-resume cover-letter audit autopilot ats mail`
+      );
+      process.exit(1);
+  }
+}
+
+// ---------- internal wrapper mode: --exec <id> <action> [arg] [extra...] ----------
+if (process.argv[2] === "--exec") {
+  const [id, action, ...restArgs] = process.argv.slice(3);
+  const sep = restArgs.indexOf("--");
+  const arg = sep === 0 ? undefined : restArgs[0];
+  const extra = restArgs.slice(sep + 1);
+  const [cmd, ...args] = await commandFor(action, arg, extra);
+  const logFd = fs.openSync(runLogPath(id), "a");
+  await updateRun(id, { pid: process.pid });
+  // The pool must not sit open (and idle-timeout) under a long child: close it
+  // for the duration and reconnect to record the outcome.
+  await closeDb();
+  const child = spawn(cmd, args, {
+    cwd: ROOT,
+    stdio: ["ignore", logFd, logFd],
+    env: { ...process.env, JOBHUNTER_RUN_ID: id },
+  });
+  const res = await new Promise((resolve) => {
+    child.on("error", (error) => resolve({ status: null, error }));
+    child.on("close", (status) => resolve({ status }));
+  });
+  fs.closeSync(logFd);
+  let log = "";
+  try {
+    log = fs.readFileSync(runLogPath(id), "utf8");
+    if (log.length > MAX_STORED_LOG) {
+      log = `…(${log.length - MAX_STORED_LOG} characters truncated; full log was runs/${id}/log.txt)\n` + log.slice(-MAX_STORED_LOG);
+    }
+  } catch {
+    /* no log file: store nothing */
+  }
+  await updateRun(id, {
+    status: res.status === 0 ? "done" : "failed",
+    exit_code: res.status,
+    ended_at: new Date().toISOString(),
+    log: log.replaceAll("\u0000", ""),
+    ...(res.error ? { error: String(res.error) } : {}),
+  });
+  await closeDb();
+  process.exit(res.status ?? 1);
+}
+
+// ---------- launcher mode ----------
+const [action, ...rest] = process.argv.slice(2);
+if (!action) {
+  console.error("usage: scripts/run <action> [arg] [passthrough...]");
+  process.exit(1);
+}
+// An id never starts with "-": `scripts/run autopilot --dry-run` has no arg.
+const arg = rest[0] && !rest[0].startsWith("-") ? rest[0] : undefined;
+const extra = arg ? rest.slice(1) : rest;
+await commandFor(action, arg, extra); // validate before registering the run
+
+const id = newRunId(action, arg);
+fs.mkdirSync(path.join(runsDir(), id), { recursive: true });
+fs.writeFileSync(
+  runLogPath(id),
+  `run ${id}\naction: ${action}${arg ? ` ${arg}` : ""}${extra.length ? ` ${extra.join(" ")}` : ""}\nstarted: ${new Date().toISOString()}\n\n`
+);
+await createRun({ id, action, arg: arg ?? null, extra });
+
+const child = spawn(
+  process.execPath,
+  [SELF, "--exec", id, action, ...(arg ? [arg] : []), "--", ...extra],
+  { cwd: ROOT, detached: true, stdio: "ignore" }
+);
+child.unref();
+await updateRun(id, { pid: child.pid });
+await closeDb();
+console.log(id);

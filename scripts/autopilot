@@ -1,0 +1,295 @@
+#!/usr/bin/env node
+// scripts/autopilot [--dry-run] — the scheduled max-automation pass:
+//
+//   1. scrape all sources (deterministic, idempotent)
+//   2. score every track-matched posting that has no worksheet yet
+//   3. auto-tailor candidates scoring >= autopilot.score_threshold:
+//        promote -> headless adjudicate (+recompute) -> assemble (tailor)
+//        -> headless drafter -> headless cover letter -> headless audit
+//        -> ATS report on the finished draft (deterministic; in the digest)
+//      capped at autopilot.max_auto_tailors_per_day; every headless step
+//      also counts against llm.max_claude_runs_per_day (enforced in
+//      scripts/lib/claude-headless.mjs — quota burn is bounded in code).
+//   4. store the day's digest (digests table) and exit.
+//
+// Every artifact produced here is a DRAFT marked "AUTO — needs your review".
+// NOTHING is ever submitted anywhere. This script never runs git, and never
+// writes to the experience bank (open questions are filed under
+// FACTS-NEEDED via scripts/headless, marked UNCONFIRMED). Overwrite safety:
+// promote refuses an existing application and tailor refuses existing
+// drafts (no --force here, ever).
+//
+// Schedule with scripts/install-autopilot (launchd; the user runs it once).
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  ROOT, q, one, closeDb, localDay, getWorksheet, getApplication, listAutopilotCandidates,
+  tailoredToday, recordTailored, addEvent, appendDigest, usageToday,
+} from "./lib/common.mjs";
+import { loadAutopilotConfig } from "./lib/llm.mjs";
+
+const dryRun = process.argv.includes("--dry-run");
+const skipScrape = process.argv.includes("--skip-scrape"); // re-run scoring/tailoring against the stored postings as-is
+const cfg = await loadAutopilotConfig();
+const today = localDay();
+const startedAt = new Date().toISOString();
+
+const log = (s) => console.log(s);
+const digest = [];
+const d = (s = "") => digest.push(s);
+
+function runStep(name, cmd, args) {
+  log(`\n=== ${name}: ${path.basename(cmd)} ${args.join(" ")}`);
+  const res = spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8" });
+  const outText = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  log(outText.trim());
+  return { ok: res.status === 0, status: res.status, out: outText };
+}
+
+const readWorksheet = (uid) => getWorksheet(uid);
+
+// ---------- 1. scrape ----------
+const scrape = skipScrape
+  ? { ok: true, out: "(skipped: --skip-scrape)" }
+  : runStep("scrape", path.join(ROOT, "scripts", "scrape"), []);
+d(`# Autopilot digest — ${today}`);
+d();
+d(`Run started ${startedAt}${dryRun ? " (DRY RUN: no promotions, no headless steps)" : ""}.`);
+d();
+d(`## Scrape`);
+d();
+d(scrape.ok ? "```" : "scrape FAILED (see the run log):\n```");
+d(scrape.out.trim().split("\n").slice(-12).join("\n"));
+d("```");
+
+// ---------- 2. score unscored ----------
+const runStarted = new Date();
+const rows = (await listAutopilotCandidates())
+  .map((r) => {
+    // Salary data some sources ship outside the structured columns: Ashby a
+    // tier-summary string ("$190K – $235K • Offers Equity"), USAJOBS a
+    // PositionRemuneration array, Remotive free text. compText is for the user's
+    // eyes; compTop is a CONSERVATIVE band-top for the comp-floor gate —
+    // only clearly-annual dollar amounts (>= $10k, or USAJOBS "Per Year"
+    // ranges) count, so hourly rates and equity percentages can never
+    // trigger a skip. Parse failure -> null -> the posting is unaffected.
+    let compText = null;
+    let compTop = null;
+    try {
+      const raw = r.raw ?? {};
+      const c = raw?.compensation ?? raw?.salary ?? null;
+      if (Array.isArray(c)) {
+        // USAJOBS PositionRemuneration
+        compText = c
+          .map((x) => `$${Number(x.MinimumRange).toLocaleString()}-$${Number(x.MaximumRange).toLocaleString()} ${x.Description ?? ""}`.trim())
+          .join("; ");
+        const annual = c.filter((x) => /PA|per year/i.test(`${x.RateIntervalCode} ${x.Description}`));
+        if (annual.length) compTop = Math.max(...annual.map((x) => Number(x.MaximumRange) || 0)) || null;
+      } else if (c != null) {
+        compText = typeof c === "string" ? c : JSON.stringify(c);
+        const amounts = [...compText.matchAll(/\$\s*([\d,]+(?:\.\d+)?)\s*([kK])?/g)]
+          .map((m) => parseFloat(m[1].replace(/,/g, "")) * (m[2] ? 1000 : 1))
+          .filter((n) => Number.isFinite(n) && n >= 10_000);
+        if (amounts.length) compTop = Math.max(...amounts);
+      }
+    } catch {
+      /* unexpected comp shape -> no comp data */
+    }
+    const { raw, ...rest } = r;
+    return { ...rest, compText, compTop };
+  });
+const fresh = (await one(
+  "SELECT count(*) AS n FROM postings WHERE first_seen >= now() - interval '24 hours' AND duplicate_of IS NULL"
+)).n;
+
+const unscored = rows.filter((r) => !r.scored);
+d();
+d(`## Scored`);
+d();
+d(`${rows.length} live track-matched postings · ${fresh} first seen in the last 24h · ${unscored.length} newly scored:`);
+d();
+const scored = [];
+for (const r of unscored) {
+  const res = runStep(`score ${r.uid}`, path.join(ROOT, "scripts", "score-posting"), [r.uid]);
+  const ws = await readWorksheet(r.uid);
+  const value = ws?.score?.value ?? null;
+  scored.push({ ...r, value, needsReview: ws?.needs_review_count ?? 0 });
+  d(`- ${r.uid} — ${r.company}: ${r.title} -> ${res.ok ? `**${value}/10**` : "SCORING FAILED"}${ws?.needs_review_count ? ` (${ws.needs_review_count} rows need review)` : ""}`);
+}
+if (!unscored.length) d("- nothing new to score");
+
+// ---------- 3. auto-tailor ----------
+const already = await tailoredToday();
+const capLeft = Math.max(0, cfg.autopilot.max_auto_tailors_per_day - already.length);
+const withSheets = [];
+for (const r of rows.filter((x) => !x.application_slug)) withSheets.push({ ...r, ws: await readWorksheet(r.uid) });
+const scoreEligible = withSheets
+  .filter((r) => (r.ws?.score?.value ?? 0) >= cfg.autopilot.score_threshold)
+  .filter((r) => !already.some((t) => t.uid === r.uid))
+  .sort((a, b) => b.ws.score.value - a.ws.score.value);
+
+// Comp floor: a listed band topping out below the floor is
+// not worth a tailoring quota, whatever the fit score says (a 9.9 fit
+// at a posted $80-100k is still a no). Gate on structured comp_max when present, else the
+// conservatively parsed band top; a posting with no listed band passes.
+const floor = cfg.autopilot.comp_floor ?? 0;
+const bandTop = (r) => r.comp_max ?? r.compTop ?? null;
+// comp_min/comp_max are annual: the source's structured band, or pay read out
+// of the description text and normalized to a year (lib/pay.mjs, feedback
+// #1). An open top ("$110,000+") has no comp_max and passes the floor.
+const compBand = (r) =>
+  r.comp_min != null || r.comp_max != null
+    ? `$${r.comp_min?.toLocaleString?.() ?? "?"}${r.comp_max != null ? `-$${r.comp_max.toLocaleString()}` : "+"}` +
+      (r.comp_source === "description" && r.comp_text ? ` (from the description: ${r.comp_text.split(" — ")[0]})` : "")
+    : (r.compText ?? "no listed band");
+const belowFloor = scoreEligible.filter((r) => floor && bandTop(r) != null && bandTop(r) < floor);
+
+// Thin-worksheet guard: a score computed from one or two extracted rows is
+// noise, not fit (HN one-liners "score" 10/10 from a single hollow row —
+// 2026-08-11 dry run). Too thin to spend quota on; the user judges those by hand.
+const minReqs = cfg.autopilot.min_requirements ?? 3;
+const tooThin = scoreEligible.filter(
+  (r) => !belowFloor.includes(r) && (r.ws.requirements ?? []).length < minReqs
+);
+const candidates = scoreEligible.filter((r) => !belowFloor.includes(r) && !tooThin.includes(r));
+
+d();
+d(`## Auto-tailored (threshold ${cfg.autopilot.score_threshold}, comp floor $${floor.toLocaleString()}, cap ${cfg.autopilot.max_auto_tailors_per_day}/day, ${already.length} already used today)`);
+d();
+d(`Every draft below is marked AUTO and waits for your review. Nothing was submitted.`);
+d();
+for (const r of belowFloor) {
+  d(`- ${r.uid} — ${r.company}: ${r.title} (${r.ws.score.value}/10): SKIPPED — listed band ${compBand(r)} tops out below the $${floor.toLocaleString()} floor`);
+}
+for (const r of tooThin) {
+  d(`- ${r.uid} — ${r.company} (${r.ws.score.value}/10 from only ${(r.ws.requirements ?? []).length} extracted requirement row${(r.ws.requirements ?? []).length === 1 ? "" : "s"}): SKIPPED — worksheet too thin to trust the score; judge by hand`);
+}
+
+let backendDown = false;
+let processed = 0;
+const adjudicated = []; // posting uids adjudicated this run (their questions go in the digest)
+
+for (const c of candidates) {
+  if (processed >= capLeft) {
+    d(`- ${c.uid} — ${c.company} (${c.ws.score.value}/10): SKIPPED — daily auto-tailor cap reached`);
+    continue;
+  }
+  if (backendDown) {
+    d(`- ${c.uid} — ${c.company} (${c.ws.score.value}/10): SKIPPED — headless backend unavailable earlier in this run`);
+    continue;
+  }
+  if (dryRun) {
+    d(`- ${c.uid} — ${c.company}: ${c.title} (${c.ws.score.value}/10): would auto-tailor (dry run)`);
+    processed++;
+    continue;
+  }
+
+  log(`\n##### auto-tailor candidate: ${c.uid} (${c.ws.score.value}/10)`);
+  const promote = runStep("promote", path.join(ROOT, "scripts", "promote"), [c.uid]);
+  const slugMatch = promote.out.match(/created application ([a-z0-9._-]+) /i);
+  if (!promote.ok || !slugMatch) {
+    d(`- ${c.uid} — ${c.company}: promote FAILED (${promote.out.trim().split("\n")[0]}) — left for you`);
+    continue;
+  }
+  const slug = slugMatch[1];
+  processed++;
+  await recordTailored(c.uid, slug);
+
+  const headless = (t, id) => runStep(t, path.join(ROOT, "scripts", "headless"), [t, id]);
+
+  const adj = headless("adjudicate", c.uid);
+  if (adj.status === 2) {
+    backendDown = true;
+    d(`- ${c.uid} — ${c.company}: promoted to ${slug}, but headless backend unavailable — adjudicate/draft/audit left for you`);
+    continue;
+  }
+  adjudicated.push(c.uid);
+
+  const after = (await readWorksheet(c.uid))?.score?.value ?? c.ws.score.value;
+  if (after < cfg.autopilot.score_threshold) {
+    d(`- ${c.uid} — ${c.company}: score dropped ${c.ws.score.value} -> ${after} after honest adjudication; promoted (${slug}) but NOT tailored — your call`);
+    continue;
+  }
+
+  const steps = [
+    ["tailor", runStep("tailor", path.join(ROOT, "scripts", "tailor"), [slug])],
+    ["draft-resume", headless("draft-resume", slug)],
+    ["cover-letter", headless("cover-letter", slug)],
+    ["audit", headless("audit", slug)],
+  ];
+  const failed = steps.filter(([, r]) => !r.ok).map(([n, r]) => `${n}${r.status === 2 ? " (backend unavailable)" : ""}`);
+  if (steps.some(([, r]) => r.status === 2)) backendDown = true;
+
+  // Audit verdict line for the digest, straight from the AI audit document.
+  let verdict = "(no audit document)";
+  const auditDoc = (await getApplication(slug))?.doc.audit_auto;
+  if (auditDoc) {
+    verdict = auditDoc.content.match(/ALL CLAIMS GROUNDED|NOT SUBMITTABLE[^\n]*/)?.[0] ?? "(no verdict line)";
+  }
+
+  // ATS report on the draft as it now stands: rendered privately and read
+  // the way an ATS reads it. Deterministic, no claude run. The line goes in
+  // the digest so the user sees parse problems, typos and bank-backed missing
+  // must-haves before they open the draft.
+  const ats = runStep("ats", path.join(ROOT, "scripts", "ats"), [slug, "--brief"]);
+  const atsLine = ats.ok ? (ats.out.match(/rubric[^\n]*/)?.[0] ?? "").replace(/\s+\(computed\)\s*$/, "") : "";
+
+  // Pipeline visibility: one note event on the application.
+  try {
+    await addEvent(slug, { type: "note", at: today, note: `auto-tailored by autopilot (adjudicated ${after}/10) — drafts marked AUTO, need your review` });
+  } catch (e) {
+    log(`could not add the autopilot note to ${slug}: ${e}`);
+  }
+
+  d(
+    `- **${c.company}: ${c.title}** (${c.uid}, ${after}/10, comp: ${compBand(c)}) -> application ${slug} — ` +
+      (failed.length ? `INCOMPLETE: ${failed.join(", ")} failed; ` : `resume + letter drafted; `) +
+      `audit: ${verdict}` +
+      (atsLine ? `\n  - ATS: ${atsLine} ([report](/applications/${slug}#ats))` : "\n  - ATS: report not computed (see the run log)")
+  );
+}
+if (!candidates.length && !belowFloor.length) d(`- no unpromoted postings at or above ${cfg.autopilot.score_threshold}`);
+
+// ---------- 4. digest ----------
+d();
+d(`## Questions for you`);
+d();
+const raised = adjudicated.length
+  ? await q(
+      "SELECT source, body FROM facts_needed WHERE kind = 'unconfirmed' AND created_at >= $1 ORDER BY id",
+      [runStarted.toISOString()]
+    )
+  : [];
+for (const f of raised) d(`_${f.source}_\n\n${f.body}`);
+d(raised.length ? "" : "- none raised this run (the running ledger is the FACTS-NEEDED page in the app)");
+d();
+d(`## Quota`);
+d();
+d(`- headless claude runs used today: ${await usageToday()}/${cfg.llm.max_claude_runs_per_day}`);
+d(`- auto-tailors used today: ${(await tailoredToday()).length}/${cfg.autopilot.max_auto_tailors_per_day}`);
+d();
+d(`Review queue: open the app (Pipeline) — AUTO-badged drafts need eyes before anything is sent.`);
+
+// A second run the same day appends after a divider (never replaces).
+if (dryRun && process.argv.includes("--no-digest")) {
+  log("\n" + digest.join("\n"));
+  log("\n(--no-digest: digest printed above, not stored)");
+} else {
+  await appendDigest(today, digest.join("\n") + "\n");
+  log(`\nstored digest for ${today} (web: /digests/${today})`);
+}
+// ---------- 5. today's briefing (best effort) ----------
+// The Today page shows a short prioritized list written by the assistant's
+// model. A real sweep writes it here so it is waiting in the morning; it
+// costs one of this sweep's claude runs (the same daily cap), never an
+// assistant turn. Skipped on --dry-run, and a failure never fails the sweep.
+if (!dryRun) {
+  try {
+    const { generateBriefing } = await import("../app/src/lib/assistant/briefing.mjs");
+    const b = await generateBriefing({ source: "autopilot" });
+    log(`briefing written: ${b.items.length} item(s) (web: /#briefing)`);
+  } catch (e) {
+    log(`briefing not written: ${e?.message ?? e}`);
+  }
+}
+await closeDb();

@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+// scripts/promote <posting-uid> [slug] — promote a scraped posting into a
+// tracked application: creates the application row (discovered event, fit
+// score if a worksheet exists) and its frozen posting document (JD snapshot —
+// postings vanish; this copy is what tailoring runs against). The
+// application appears on the pipeline board immediately.
+import { getPosting, getWorksheet, createApplication, closeDb, ValidationError } from "./lib/common.mjs";
+
+const [uid, slugArg] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+if (!uid) {
+  console.error("usage: scripts/promote <posting-uid> [slug]");
+  process.exit(1);
+}
+
+const p = await getPosting(uid);
+if (!p) {
+  console.error(`posting not found: ${uid}`);
+  await closeDb();
+  process.exit(1);
+}
+
+// Fit score, if this posting has a scoring worksheet.
+const ws = await getWorksheet(uid);
+const fit = ws?.score?.value ?? null;
+
+const postedLine = p.posted_at ? `Posted: ${String(p.posted_at).slice(0, 10)} · ` : "";
+const postingMd =
+  `# ${p.title} — ${p.company}\n\n` +
+  `${postedLine}First seen: ${String(p.first_seen).slice(0, 10)} · Source: ${p.source} · ${p.url}\n` +
+  (p.location ? `Location: ${p.location}\n` : "") +
+  `\n---\n\n${p.description_text ?? "(no description captured — paste the JD here)"}\n`;
+
+try {
+  const slug = await createApplication(
+    {
+      company: p.company,
+      title: p.title,
+      url: p.url,
+      source: p.source,
+      location: p.location ? p.location.split(";")[0].trim().slice(0, 300) : null,
+      track: p.track ? p.track.split(",")[0] : null,
+    },
+    { slug: slugArg, posting_uid: uid, fit_score: fit, postingMd, by: "promote" }
+  );
+  // autopilot parses this line for the slug — keep its shape.
+  console.log(`created application ${slug} (application record + frozen posting document)`);
+  if (fit != null) console.log(`fit score ${fit}/10 carried over from worksheet ${uid}`);
+} catch (e) {
+  if (!(e instanceof ValidationError)) throw e;
+  console.error(e.message);
+  process.exitCode = 1;
+}
+await closeDb();

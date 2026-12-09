@@ -1,0 +1,30 @@
+#!/bin/bash
+# scripts/test-mail [--keep] — the Gmail integration tests (tests/mail/) on a
+# throwaway database, with a fake Gmail and a temp secrets dir. Never touches
+# the jobhunter database, the real .secrets/, or the network.
+#
+#   1. create an empty jobhunter_mailtest (dropped first)
+#   2. scripts/migrate against it
+#   3. node --test tests/mail/   (the tests seed a fictional pipeline: tests/mail/seed.mjs;
+#      DATABASE_URL and JOBHUNTER_SECRETS_DIR point at the throwaway copies)
+#   4. drop it (--keep leaves it for a look with psql)
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
+PG_BIN="${PG_BIN:-/opt/homebrew/opt/postgresql@18/bin}"
+export PATH="$PG_BIN:$PATH"
+DB=jobhunter_mailtest
+SECRETS="$(mktemp -d -t jobhunter-mailtest)"
+cleanup() {
+  rm -rf "$SECRETS"
+  if [[ "${1:-}" != "--keep" ]]; then dropdb --if-exists "$DB" 2>/dev/null || true; fi
+}
+trap 'cleanup "${KEEP:-}"' EXIT
+[[ "${1:-}" == "--keep" ]] && KEEP=--keep
+
+dropdb --if-exists "$DB"
+createdb "$DB"
+export DATABASE_URL="${JOBHUNTER_TEST_DATABASE_URL_BASE:-postgres://localhost:5432}/$DB"
+export JOBHUNTER_SECRETS_DIR="$SECRETS/mailtest"
+"$REPO/scripts/migrate"
+cd "$REPO"
+node --test --test-concurrency=1 tests/mail/

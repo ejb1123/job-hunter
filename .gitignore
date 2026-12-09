@@ -1,0 +1,30 @@
+# Dependencies & build output
+node_modules/
+.next/
+.next-*/
+next-env.d.ts
+out/
+dist/
+
+# Local-only config
+.claude/settings.local.json
+.env
+.env.*
+!.env.example
+
+# OS noise
+.DS_Store
+*.log
+__pycache__/
+
+# Run logs and operational state. Root-anchored: an unanchored "runs/" would
+# also ignore app/src/app/runs/ (the runs UI source).
+/runs/
+
+# Nightly pg_dump backups (scripts/backup-db). The database is the source of
+# truth and is not versioned by git; these dumps are its history.
+/backups/
+
+# Gmail OAuth client + token (scripts/gmail-auth, docs/gmail-setup.md):
+# owner-only files, never committed, never in a pg_dump.
+/.secrets/

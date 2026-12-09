@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+// scripts/check-lexicon — flag lexicon entries that have drifted from the live
+// experience bank. The fit lexicon (scripts/lib/lexicon.mjs
+// TECH) is maintained by hand; an entry with empty bankTerms says "no evidence
+// in the bank", which goes stale the day the user banks a fact naming it (BGP, Azure
+// and Ansible all did). This lists every empty-bankTerms entry that some live
+// bank entry names, with the entry id and the words around the match.
+//
+// It only reports. A mention is not always evidence ("No AWS (per user)" names
+// AWS too): read each hit, then either give the entry bankTerms and a
+// note, or list the denying bank entry id in its `deniedBy`.
+//
+// Exit code 1 when anything is flagged, so it can gate a check run.
+import { TECH } from "./lib/lexicon.mjs";
+import { q, closeDb } from "./lib/common.mjs";
+
+const rows = await q(
+  `SELECT e.id, e.body, coalesce(array_to_string(e.skills, ', '), '') AS skills
+   FROM bank_entries e WHERE NOT e.retired ORDER BY e.id`
+);
+const bounded = (alias) =>
+  new RegExp(`(?<![a-z0-9])${alias.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")}(?![a-z0-9])`, "i");
+
+let flagged = 0;
+for (const t of TECH) {
+  if ((t.bankTerms ?? []).length) continue;
+  const hits = [];
+  for (const r of rows) {
+    // An entry the lexicon records as DENYING the skill ("No AWS") is not drift.
+    if ((t.deniedBy ?? []).includes(r.id)) continue;
+    const text = `${r.body}\n${r.skills}`;
+    for (const a of t.aliases ?? []) {
+      const m = text.match(bounded(a));
+      if (!m) continue;
+      const at = m.index;
+      hits.push({ id: r.id, alias: a, around: text.slice(Math.max(0, at - 60), at + 80).replace(/\s+/g, " ").trim() });
+      break;
+    }
+  }
+  if (!hits.length) continue;
+  flagged++;
+  console.log(`\n${t.canon}: lexicon says no bank evidence (bankTerms empty${t.note ? `; note: "${t.note}"` : ""})`);
+  for (const h of hits.slice(0, 5)) console.log(`  ${h.id} names "${h.alias}": …${h.around}…`);
+  if (hits.length > 5) console.log(`  …and ${hits.length - 5} more`);
+}
+console.log(flagged ? `\n${flagged} lexicon entr${flagged === 1 ? "y" : "ies"} to review against the bank.` : "Lexicon agrees with the bank: no empty-evidence entry is named by a live bank entry.");
+await closeDb();
+process.exit(flagged ? 1 : 0);

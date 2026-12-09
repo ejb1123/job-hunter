@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+// scripts/parse-pay [--dry-run] — re-read pay from the stored description
+// text of every posting whose band did not come from its source, normalize it
+// to a year, and store it in comp_min/comp_max (comp_source = 'description')
+// so the comp floor sees it. New postings get this on scrape (upsertPosting);
+// this is the backfill, and the thing to re-run after changing lib/pay.mjs.
+// Prints every row it parsed: read them before trusting them.
+import { reparsePay, closeDb } from "./lib/common.mjs";
+
+const dryRun = process.argv.includes("--dry-run");
+const { scanned, parsed } = await reparsePay({ dryRun });
+const money = (n) => (n == null ? "open" : `$${Number(n).toLocaleString("en-US")}`);
+for (const r of parsed) {
+  console.log(
+    r.cleared
+      ? `${r.uid.padEnd(28)} ${r.company.slice(0, 24).padEnd(24)} (band no longer parses: cleared)`
+      : `${r.uid.padEnd(28)} ${r.company.slice(0, 24).padEnd(24)} ${money(r.comp_min).padStart(9)} to ${money(r.comp_max).padEnd(9)} ${r.changed ? "*" : " "} ${r.comp_text}`
+  );
+}
+const changed = parsed.filter((r) => r.changed).length;
+console.log(
+  `\n${scanned} postings without a source band scanned · ${parsed.filter((r) => !r.cleared).length} have pay in their text · ` +
+    `${changed} ${dryRun ? "would change (dry run: nothing written)" : "updated"}`
+);
+await closeDb();

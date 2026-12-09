@@ -1,0 +1,61 @@
+#!/usr/bin/env node
+// scripts/backup-db [--keep N] — pg_dump the job-hunter database to
+// backups/jobhunter-YYYY-MM-DD-HHMMSS.dump (custom format, gitignored), check
+// the dump is readable, and prune to the newest N (default 14).
+//
+// Git no longer versions the data — these dumps (plus the in-database
+// `revisions` table) are its history. Scheduled nightly by
+// scripts/install-backup. Restore one with:
+//
+//   createdb jobhunter_restore
+//   pg_restore --no-owner -d jobhunter_restore backups/<file>.dump
+//
+// Rendered PDFs under out/ are not in the dump: they are regenerated from
+// the stored markdown (scripts/render-resume / render-letter).
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { ROOT, databaseUrl } from "./lib/common.mjs";
+
+const keepArg = process.argv.indexOf("--keep");
+const keep = keepArg > -1 ? Number(process.argv[keepArg + 1]) : 14;
+if (!Number.isInteger(keep) || keep < 1) {
+  console.error("--keep needs a whole number >= 1");
+  process.exit(1);
+}
+
+const PG_BIN = process.env.PG_BIN || "/opt/homebrew/opt/postgresql@18/bin";
+const tool = (name) => (fs.existsSync(path.join(PG_BIN, name)) ? path.join(PG_BIN, name) : name);
+const dir = path.join(ROOT, "backups");
+fs.mkdirSync(dir, { recursive: true });
+
+const stamp = new Date().toLocaleString("sv").replace(" ", "-").replace(/:/g, "");
+const file = path.join(dir, `jobhunter-${stamp}.dump`);
+const tmp = `${file}.partial`;
+
+const dump = spawnSync(tool("pg_dump"), ["--format=custom", "--no-owner", "--file", tmp, databaseUrl()], {
+  stdio: ["ignore", "inherit", "inherit"],
+});
+if (dump.status !== 0) {
+  fs.rmSync(tmp, { force: true });
+  console.error(`pg_dump failed (exit ${dump.status}${dump.error ? `, ${dump.error.message}` : ""}) — no backup written`);
+  process.exit(1);
+}
+// A dump that cannot be listed is not a backup.
+const list = spawnSync(tool("pg_restore"), ["--list", tmp], { encoding: "utf8" });
+const tables = (list.stdout ?? "").split("\n").filter((l) => / TABLE DATA /.test(l)).length;
+if (list.status !== 0 || tables < 20) {
+  fs.rmSync(tmp, { force: true });
+  console.error(`backup verification failed (pg_restore --list exit ${list.status}, ${tables} tables) — no backup kept`);
+  process.exit(1);
+}
+fs.renameSync(tmp, file);
+
+const dumps = fs.readdirSync(dir).filter((f) => /^jobhunter-[\d-]+\.dump$/.test(f)).sort();
+const pruned = dumps.slice(0, Math.max(0, dumps.length - keep));
+for (const f of pruned) fs.rmSync(path.join(dir, f));
+
+console.log(
+  `${new Date().toISOString()} backup ok: ${path.relative(ROOT, file)} (${(fs.statSync(file).size / 1024).toFixed(0)} KB, ${tables} tables); ` +
+    `kept ${dumps.length - pruned.length}, pruned ${pruned.length}`
+);

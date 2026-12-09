@@ -1,0 +1,164 @@
+/* DESIGN TOKENS — the one place a visual change starts.
+   Everything in components/ui/ui.css is styled ONLY through these custom
+   properties; change values here and every page follows.
+
+   Direction (2026-12-07 redesign): a dense work console. Neutral graphite
+   surfaces, one quiet accent for focus/selection/links, and color reserved
+   for meaning — pipeline stages, fit-score tiers, verdicts. Dark is the
+   default; light applies when the system prefers it or the toggle pins it.
+
+   The two light blocks must stay identical — CSS cannot share a block
+   between an attribute selector and a media query.
+
+   Contrast, computed 2026-12-07 (WCAG ratio): --text, --muted and --accent
+   are >= 4.5:1 on every surface token in both themes. --faint is >= 4.5:1
+   on every surface in light (the sidebar's counts and key letters sit on
+   --rail, where the first value measured 4.46) and on --rail, --bg, --surface
+   and --raised in dark; on dark --selected it measures 4.25, so
+   [data-selected] rows remap --faint to --muted (5.74:1) in ui.css. Stage/tone colors
+   are >= 4.5:1 on --bg and --surface and can dip to about 4:1 on
+   --raised/--selected. Re-check when changing them. */
+
+:root {
+  color-scheme: dark;
+
+  /* surfaces, back to front */
+  --rail: #121518; /* sidebar */
+  --bg: #171a1e; /* page canvas */
+  --surface: #1d2126; /* panels, tables, inputs */
+  --raised: #252a31; /* hover, table header, kbd */
+  --selected: #233242; /* keyboard-selected row */
+  --border: #2c323a;
+  --border-strong: #3d4550;
+
+  /* text */
+  --text: #dde2e7;
+  --muted: #a3adb8;
+  --faint: #8a94a0;
+
+  /* the one accent: focus, selection, links */
+  --accent: #6cc3cf;
+  --accent-strong: #8fd6e0;
+  --on-accent: #0f1a1c;
+
+  /* pipeline stages */
+  --stage-discovered: #98a2ad;
+  --stage-applied: #7aa7f0;
+  --stage-screen: #b79be8;
+  --stage-interview: #e0a458;
+  --stage-offer: #6cc587;
+  --stage-rejected: #e58a8a;
+  --stage-ghosted: #7f8893;
+
+  /* semantic tones (badges, verdicts, score tiers) */
+  --tone-ok: #6cc587;
+  --tone-warn: #e0a458;
+  --tone-danger: #e58a8a;
+  --tone-info: #7aa7f0;
+  --tone-draft: #b79be8;
+  --tone-neutral: #98a2ad;
+  --tint: 16%; /* how much of a tone goes into a badge background */
+
+  /* type */
+  --font-body: "IBM Plex Sans Variable", "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --text-base: 13px; /* UI */
+  --text-doc: 15px; /* long-form reading */
+  --text-sm: 12px;
+  --text-xs: 11px;
+  --text-h1: 14px; /* page title sits in the top bar */
+  --text-h2: 13px;
+  --leading: 1.45;
+  --leading-doc: 1.6;
+
+  /* space (4px grid) */
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 24px;
+  --space-7: 40px;
+
+  /* shape */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-pill: 999px;
+  --border-width: 1px;
+  --focus-ring: 2px solid var(--accent);
+  --shadow-pop: 0 12px 40px rgb(0 0 0 / 0.45);
+
+  /* layout */
+  --rail-width: 196px;
+  --rail-width-collapsed: 44px;
+  --bar-height: 44px;
+  --row-height: 30px;
+  --measure-form: 60rem;
+  --measure-doc: 72ch;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --rail: #eceef1;
+  --bg: #f6f7f8;
+  --surface: #ffffff;
+  --raised: #f0f2f4;
+  --selected: #e1eef2;
+  --border: #dde1e6;
+  --border-strong: #c3cad2;
+  --text: #1b2026;
+  --muted: #59636e;
+  --faint: #626c78;
+  --accent: #0c6f7c;
+  --accent-strong: #095661;
+  --on-accent: #ffffff;
+  --stage-discovered: #59636e;
+  --stage-applied: #2760c4;
+  --stage-screen: #7046b8;
+  --stage-interview: #96560a;
+  --stage-offer: #1c7a3c;
+  --stage-rejected: #b23a3a;
+  --stage-ghosted: #6a737d;
+  --tone-ok: #1c7a3c;
+  --tone-warn: #96560a;
+  --tone-danger: #b23a3a;
+  --tone-info: #2760c4;
+  --tone-draft: #7046b8;
+  --tone-neutral: #59636e;
+  --tint: 11%;
+  --shadow-pop: 0 12px 40px rgb(20 30 40 / 0.18);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --rail: #eceef1;
+    --bg: #f6f7f8;
+    --surface: #ffffff;
+    --raised: #f0f2f4;
+    --selected: #e1eef2;
+    --border: #dde1e6;
+    --border-strong: #c3cad2;
+    --text: #1b2026;
+    --muted: #59636e;
+    --faint: #626c78;
+    --accent: #0c6f7c;
+    --accent-strong: #095661;
+    --on-accent: #ffffff;
+    --stage-discovered: #59636e;
+    --stage-applied: #2760c4;
+    --stage-screen: #7046b8;
+    --stage-interview: #96560a;
+    --stage-offer: #1c7a3c;
+    --stage-rejected: #b23a3a;
+    --stage-ghosted: #6a737d;
+    --tone-ok: #1c7a3c;
+    --tone-warn: #96560a;
+    --tone-danger: #b23a3a;
+    --tone-info: #2760c4;
+    --tone-draft: #7046b8;
+    --tone-neutral: #59636e;
+    --tint: 11%;
+    --shadow-pop: 0 12px 40px rgb(20 30 40 / 0.18);
+  }
+}

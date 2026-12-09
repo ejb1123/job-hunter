@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+// scripts/mail-sync [--days N] [--dry-run] [--reclassify] — read new mail from
+// the user's personal Gmail, keep what is job-related, drop the rest
+// (scripts/lib/mail-sync.mjs; classifier scripts/lib/mail-classify.mjs).
+// Read-only at Gmail: this never changes, labels or sends anything.
+//
+//   scripts/mail-sync               incremental pass (history id), or the last
+//                                   30 days on the first pass
+//   scripts/mail-sync --days 14     a search window instead of history
+//   scripts/mail-sync --dry-run     classify and print, store nothing
+//   scripts/mail-sync --reclassify  re-run the classifier over stored mail
+//                                   (after a rule change; no network)
+//
+// Runs every 30 minutes under launchd once the user installs it (scripts/install-mail)
+// and from Today's "Check mail now" button (scripts/run mail).
+// Exit codes: 0 done, or nothing to do (not connected; a dead login already
+// reported); 3 the login is dead and needs scripts/gmail-auth; 1 an error.
+import { syncMail, reclassifyStored } from "./lib/mail-sync.mjs";
+import { closeDb } from "./lib/common.mjs";
+
+const args = process.argv.slice(2);
+const arg = (name) => {
+  const i = args.indexOf(name);
+  return i > -1 ? args[i + 1] : undefined;
+};
+const stamp = () => new Date().toLocaleString("sv");
+
+if (args.includes("--reclassify")) {
+  const r = await reclassifyStored({ dry: args.includes("--dry-run") });
+  console.log(`${stamp()} reclassified ${r.total} stored message(s); ${r.changed} changed`);
+} else {
+  const days = arg("--days") != null ? Number(arg("--days")) : undefined;
+  if (days != null && !(Number.isInteger(days) && days >= 1 && days <= 365)) {
+    console.error("--days takes a whole number from 1 to 365");
+    process.exitCode = 1;
+  } else {
+    const r = await syncMail({ days, dry: args.includes("--dry-run"), log: (s) => console.log(s) });
+    console.log(`${stamp()} mail: ${r.status}${r.detail ? `: ${r.detail}` : ""}`);
+    process.exitCode = r.status === "needs_reconnect" ? 3 : r.status === "error" ? 1 : 0;
+  }
+}
+await closeDb();

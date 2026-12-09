@@ -1,0 +1,97 @@
+#!/usr/bin/env node
+// scripts/ats — the deterministic ATS report (scripts/lib/ats.mjs): will this
+// resume parse, how does it rank against the posting's must-haves, what is
+// missing that the bank backs, which knockout questions to prepare. No LLM.
+//
+//   scripts/ats <application-slug>     the application's tailored resume against its posting
+//   scripts/ats <posting-uid>          each base resume variant against the posting
+//                                      (a posting with a tailored application reports that instead)
+//   scripts/ats --applications         every application that has a resume
+//   scripts/ats --open [--top N]       open scored postings x base variants (N highest fit; default all)
+//   options: --json     print the report(s) as JSON instead of text
+//            --force    recompute even when nothing it depends on changed
+//            --brief    one line per report
+//
+// Reports are stored in ats_reports, keyed by the resume's content hash; a
+// report is recomputed only when the resume, the posting, the worksheet, the
+// bank or the engine version changed. `scripts/jh ats <id>` is the same thing.
+import { closeDb, q, getApplication, getPosting } from "./lib/common.mjs";
+import { applicationReport, postingVariantReports, renderText, headline, variantLine } from "./lib/ats.mjs";
+
+const args = process.argv.slice(2);
+const flag = (f) => args.includes(f);
+const opt = (f) => (args.includes(f) ? args[args.indexOf(f) + 1] : null);
+const ids = args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--top");
+const asJson = flag("--json");
+const brief = flag("--brief");
+const opts = { force: flag("--force") };
+
+const results = [];
+const emit = (r) => {
+  results.push(r);
+  if (asJson) return;
+  if (brief) {
+    const s = r.report.subject;
+    console.log(`${(s.kind === "application" ? s.slug : `${s.posting_uid} x ${s.variant_id}`).padEnd(64)} ${headline(r)}${r.reused ? "" : "  (computed)"}`);
+  } else process.stdout.write(renderText(r) + "\n");
+};
+async function variants(posting) {
+  const reports = await postingVariantReports(posting, opts);
+  if (!asJson) {
+    console.log(`${posting.uid} — ${posting.company}: ${posting.title.slice(0, 70)}\n  base variants, best first: ${variantLine(reports)}\n`);
+  }
+  if (brief) results.push(...reports);
+  else for (const r of reports) emit(r);
+}
+
+let exit = 0;
+try {
+  if (flag("--applications")) {
+    for (const { slug } of await q("SELECT slug FROM applications ORDER BY slug")) {
+      const app = await getApplication(slug);
+      if (app.doc.resume) emit(await applicationReport(app, opts));
+      else if (!asJson) console.log(`${slug}: no resume document yet, nothing to check (tailor it first)\n`);
+    }
+  } else if (flag("--open")) {
+    const top = Math.floor(Number(opt("--top"))) || null;
+    const rows = await q(
+      `SELECT p.uid FROM postings p JOIN worksheets w ON w.uid = p.uid
+       WHERE NOT p.dismissed AND p.duplicate_of IS NULL
+         AND NOT EXISTS (SELECT 1 FROM applications a
+                         JOIN application_documents d ON d.application_slug = a.slug AND d.kind = 'resume'
+                         WHERE a.posting_uid = p.uid)
+       ORDER BY w.score DESC, p.uid ${top ? `LIMIT ${top}` : ""}`
+    );
+    for (const { uid } of rows) await variants(await getPosting(uid));
+  } else if (ids.length) {
+    for (const id of ids) {
+      const app = await getApplication(id);
+      const posting = app ? (app.posting_uid ? await getPosting(app.posting_uid) : null) : await getPosting(id);
+      const tailored = app?.doc.resume
+        ? app
+        : !app && posting?.application_slug
+          ? await getApplication(posting.application_slug)
+          : null;
+      if (tailored?.doc.resume) {
+        if (!app && !asJson) console.log(`${id} is in the pipeline as ${tailored.slug}; reporting that application's tailored resume.\n`);
+        emit(await applicationReport(tailored, opts));
+      } else if (posting) {
+        if (app && !asJson) console.log(`${id} has no resume document yet; showing the base variants against its posting instead.\n`);
+        await variants(posting);
+      } else {
+        console.error(`ats: "${id}" is not an application slug or a posting uid${app ? " (the application has no resume and no linked posting)" : ""}`);
+        exit = 1;
+      }
+    }
+  } else {
+    console.error("usage: scripts/ats <application-slug|posting-uid> [--json] [--force] [--brief]\n       scripts/ats --applications | --open [--top N]");
+    exit = 1;
+  }
+  if (asJson) process.stdout.write(JSON.stringify(results.length === 1 ? results[0] : results, null, 1) + "\n");
+} catch (e) {
+  console.error(`ats: ${e.message}`);
+  exit = 1;
+} finally {
+  await closeDb();
+}
+process.exitCode = exit; // not process.exit(): a large --json report must finish writing to a pipe first

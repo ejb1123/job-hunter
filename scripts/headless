@@ -1,0 +1,306 @@
+#!/usr/bin/env node
+// scripts/headless <task> <target> — run ONE headless judgment step through
+// the model layer (scripts/lib/llm.mjs; backend per Settings → Automation).
+// Prompts come from scripts/prompts/*.txt. Every artifact a headless run
+// produces is a DRAFT: marked AUTO, queued for the user's review, never submitted.
+//
+//   scripts/headless adjudicate <uid> [--first-only] [--no-checkin]
+//       Adjudicate needs_review rows in the score worksheet (tailor.md
+//       step 1), recompute the score, and file open questions under
+//       FACTS-NEEDED as "UNCONFIRMED — needs you" — never in the experience
+//       bank (a machine-written line there would become citable "fact").
+//   scripts/headless draft-resume <slug>     tailor.md step 3, resume half
+//   scripts/headless cover-letter <slug>     tailor.md step 3, letter half
+//   scripts/headless audit <slug>            tailor.md step 5, reviewer pass
+//
+// CHECKOUT / CHECK-IN. The data lives in Postgres and a headless run has no
+// database access (no Bash). So each run gets a working directory
+// runs/work/<label>-<time>/ with markdown/YAML copies of what it may read,
+// plus the one or two files it may edit; when the model finishes, THIS script
+// validates the edited file and checks it into the database:
+//   - adjudicate: only status / needs_review / note and APPENDED evidence
+//     refs are taken from the edited worksheet, row by row; anything else the
+//     model changed is ignored, and a worksheet whose rows no longer line up
+//     is rejected whole.
+//   - audit: lands as the `audit_auto` document — never the hand audit.
+// --no-checkin leaves the results in the working directory (testing).
+//
+// Guardrails live in scripts/lib/claude-headless.mjs (tool allowlists per
+// task here; Bash/web denied always there; per-day run cap in code).
+import fs from "node:fs";
+import path from "node:path";
+import {
+  ROOT, ID_RE, closeDb, localDay,
+  getWorksheet, saveWorksheet, recomputeWorksheet, worksheetYaml, parseWorksheetYaml,
+  getApplication, saveDocument, variantForTrack, bankMarkdown, addUnconfirmed, ValidationError,
+} from "./lib/common.mjs";
+import { runJudgment, renderTemplate, slopRules } from "./lib/llm.mjs";
+
+const args = process.argv.slice(2);
+const task = args[0];
+const target = args[1];
+const flag = (name) => args.includes(name);
+
+if (!task || !target) {
+  console.error("usage: scripts/headless <adjudicate|draft-resume|cover-letter|audit> <uid|slug> [flags]");
+  process.exit(1);
+}
+if (!ID_RE.test(target) || target.includes("..")) {
+  console.error(`invalid target id: ${target}`);
+  process.exit(1);
+}
+
+const today = localDay();
+const label = `${task}-${target}`;
+const noCheckin = flag("--no-checkin");
+const rel = (p) => path.relative(ROOT, p);
+const out = (s) => process.stdout.write(s);
+
+async function die(err) {
+  await closeDb();
+  if (err?.code === "backend-unavailable" || err?.code === "quota-exceeded" || err?.code === "timeout") {
+    console.error(`\nBACKEND UNAVAILABLE (${err.code}): ${err.message}`);
+    process.exit(2);
+  }
+  if (err instanceof ValidationError || err?.code === "precondition") {
+    console.error(`\nheadless ${task}: ${err.message}`);
+    process.exit(1);
+  }
+  console.error(`\nheadless ${task} failed: ${err?.stack ?? err}`);
+  process.exit(1);
+}
+const precondition = (message) => Object.assign(new Error(message), { code: "precondition" });
+
+// ---- working directory -----------------------------------------------------
+const workDir = path.join(
+  ROOT, "runs", "work",
+  `${label}-${new Date().toISOString().replace(/[:.]/g, "").slice(0, 15)}`.slice(0, 120)
+);
+const wpath = (name) => path.join(workDir, name);
+function checkout(name, content) {
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(wpath(name), content);
+  return wpath(name);
+}
+const readBack = (name) => (fs.existsSync(wpath(name)) ? fs.readFileSync(wpath(name), "utf8") : null);
+
+/** The bank export every task reads; Edit/Write on it are denied outright. */
+async function checkoutBank() {
+  const p = checkout("experience-bank.md", await bankMarkdown());
+  return { path: rel(p), deny: [`Edit(${rel(p)})`, `Write(${rel(p)})`, `Edit(./${rel(p)})`, `Write(./${rel(p)})`] };
+}
+
+/** Prepend the AUTO marker if the text doesn't already carry one (code-level
+ *  guarantee — the UI badges on this line; prompts alone are not a guarantee). */
+function withAutoMarker(text, kind) {
+  if (text.includes("AUTO-DRAFT") || text.includes("AUTO-AUDIT")) return text;
+  return `<!-- ${kind} (headless ${label}, ${today}) — needs your review; delete this line only after reviewing -->\n` + text;
+}
+
+async function appContext(slug) {
+  const app = await getApplication(slug);
+  if (!app) throw precondition(`no application "${slug}" — promote first`);
+  const uid = app.posting.posting_id;
+  const ws = uid ? await getWorksheet(uid) : null;
+  return { app, uid, ws, title: app.posting.title ?? "(role)", company: app.posting.company ?? slug };
+}
+
+/**
+ * Take the model's adjudication from the edited worksheet, field by field.
+ * Returns the merged document, or throws ValidationError if the edited file
+ * can no longer be lined up with the stored rows.
+ */
+function mergeAdjudication(stored, edited) {
+  if (edited.requirements.length !== stored.requirements.length) {
+    throw new ValidationError(
+      `edited worksheet has ${edited.requirements.length} rows, stored has ${stored.requirements.length} — not checked in`
+    );
+  }
+  const merged = structuredClone(stored);
+  const changes = [];
+  merged.requirements.forEach((row, i) => {
+    const e = edited.requirements[i];
+    if (e.requirement !== row.requirement) {
+      throw new ValidationError(`edited worksheet row ${i + 1} has different requirement text — not checked in`);
+    }
+    if (e.status !== row.status || !!e.needs_review !== !!row.needs_review) {
+      changes.push(`row ${i + 1}: ${row.status}${row.needs_review ? "*" : ""} -> ${e.status}${e.needs_review ? "*" : ""}`);
+    }
+    row.status = e.status;
+    row.needs_review = !!e.needs_review;
+    if (e.note != null) row.note = String(e.note);
+    // Evidence is append-only: keep every stored ref, add refs the model cited.
+    const have = new Set((row.matched_evidence ?? []).map((x) => x.entry));
+    for (const ev of e.matched_evidence ?? []) {
+      if (have.has(ev.entry)) continue;
+      have.add(ev.entry);
+      row.matched_evidence.push({ entry: ev.entry, role: ev.role ?? null, strength: ev.strength ?? null, text: ev.text ?? null });
+    }
+  });
+  return { merged, changes };
+}
+
+const tasks = {
+  async adjudicate() {
+    const stored = await getWorksheet(target);
+    if (!stored) throw precondition(`no worksheet for ${target} — run: scripts/score-posting ${target}`);
+    const bank = await checkoutBank();
+    const worksheet = checkout("worksheet.yaml", worksheetYaml(stored));
+    const questions = checkout("questions-for-user.md", "");
+
+    const prompt = renderTemplate("adjudicate-worksheet", {
+      WORKSHEET_PATH: rel(worksheet),
+      QUESTIONS_PATH: rel(questions),
+      BANK_PATH: bank.path,
+      UID: target,
+      DATE: today,
+      EXTRA: flag("--first-only")
+        ? "TEST MODE: adjudicate ONLY the FIRST needs_review row in the file; leave every other row untouched."
+        : "",
+    });
+    const res = await runJudgment({
+      prompt,
+      label,
+      allowedTools: [
+        "Read", "Grep", "Glob",
+        `Edit(${rel(worksheet)})`, `Write(${rel(worksheet)})`,
+        `Edit(${rel(questions)})`, `Write(${rel(questions)})`,
+      ],
+      denyTools: bank.deny,
+      onOutput: out,
+    });
+
+    if (noCheckin) {
+      out(`\n[checkin] skipped (--no-checkin); results left in ${rel(workDir)}/\n`);
+      return res;
+    }
+    const edited = parseWorksheetYaml(readBack("worksheet.yaml") ?? "");
+    const { merged, changes } = mergeAdjudication(stored, edited);
+    await saveWorksheet(merged, { reason: "adjudicated" });
+    const doc = await recomputeWorksheet(target, { reason: "adjudicated-recompute" });
+    out(`\n[checkin] worksheet ${target}: ${changes.length} row(s) changed${changes.length ? ` (${changes.join("; ")})` : ""}\n`);
+    out(`[recompute] score ${doc.score.value}/10, ${doc.gaps.length} gaps, ${doc.needs_review_count} rows still need review\n`);
+    // Open questions go to the question ledger, marked — never the bank.
+    const qtext = (readBack("questions-for-user.md") ?? "").trim();
+    if (qtext) {
+      await addUnconfirmed({ source: `headless adjudication of ${target}, ${today}`, body: qtext });
+      out(`[questions] filed under FACTS-NEEDED (marked UNCONFIRMED)\n`);
+    }
+    return res;
+  },
+
+  async "draft-resume"() {
+    const { app, uid, ws, title, company } = await appContext(target);
+    if (!app.doc.resume) throw precondition(`no resume draft for ${target} — run: scripts/tailor ${target}`);
+    if (!ws) throw precondition("worksheet missing — score + adjudicate first");
+    const bank = await checkoutBank();
+    const resume = checkout("resume.md", app.doc.resume.content);
+    const prompt = renderTemplate("draft-resume", {
+      SLUG: target,
+      TITLE: title,
+      COMPANY: company,
+      RESUME_PATH: rel(resume),
+      BANK_PATH: bank.path,
+      WORKSHEET_PATH: rel(checkout("worksheet.yaml", worksheetYaml(ws))),
+      POSTING_PATH: rel(checkout("posting.md", app.doc.posting?.content ?? "(no posting captured)")),
+      SLOP_RULES: slopRules(),
+    });
+    const res = await runJudgment({
+      prompt,
+      label,
+      allowedTools: ["Read", "Grep", "Glob", "Skill", `Edit(${rel(resume)})`, `Write(${rel(resume)})`],
+      denyTools: bank.deny,
+      onOutput: out,
+    });
+    if (noCheckin) return res;
+    const text = readBack("resume.md");
+    if (!text?.trim()) throw new ValidationError("the run left an empty resume — nothing checked in");
+    await saveDocument(target, "resume", withAutoMarker(text, "AUTO-DRAFT"), { by: `headless:${label}` });
+    out(`\n[checkin] resume draft for ${target} saved (marked AUTO-DRAFT)\n`);
+    return res;
+  },
+
+  async "cover-letter"() {
+    const { app, ws, title, company } = await appContext(target);
+    if (!app.doc.cover_letter) throw precondition(`no cover-letter scaffold for ${target} — run: scripts/tailor ${target}`);
+    if (!ws) throw precondition("worksheet missing — score + adjudicate first");
+    const bank = await checkoutBank();
+    const letter = checkout("cover-letter.md", app.doc.cover_letter.content);
+    const prompt = renderTemplate("draft-cover-letter", {
+      SLUG: target,
+      TITLE: title,
+      COMPANY: company,
+      LETTER_PATH: rel(letter),
+      BANK_PATH: bank.path,
+      RESUME_PATH: rel(checkout("resume.md", app.doc.resume?.content ?? "(no resume draft)")),
+      WORKSHEET_PATH: rel(checkout("worksheet.yaml", worksheetYaml(ws))),
+      POSTING_PATH: rel(checkout("posting.md", app.doc.posting?.content ?? "(no posting captured)")),
+      SLOP_RULES: slopRules(),
+    });
+    const res = await runJudgment({
+      prompt,
+      label,
+      allowedTools: ["Read", "Grep", "Glob", "Skill", `Edit(${rel(letter)})`, `Write(${rel(letter)})`],
+      denyTools: bank.deny,
+      onOutput: out,
+    });
+    if (noCheckin) return res;
+    const text = readBack("cover-letter.md");
+    if (!text?.trim()) throw new ValidationError("the run left an empty cover letter — nothing checked in");
+    await saveDocument(target, "cover_letter", withAutoMarker(text, "AUTO-DRAFT"), { by: `headless:${label}` });
+    out(`\n[checkin] cover letter for ${target} saved (marked AUTO-DRAFT)\n`);
+    return res;
+  },
+
+  async audit() {
+    const { app, ws, title, company } = await appContext(target);
+    if (!app.doc.resume) throw precondition("nothing to audit — tailor first");
+    const bank = await checkoutBank();
+    const variant = app.track ? await variantForTrack(app.track) : null;
+    // Auto-audits have their own document kind: a headless re-run must never
+    // replace a fresh-eyes hand audit.
+    const audit = wpath("tailor-audit-auto.md");
+    fs.mkdirSync(workDir, { recursive: true });
+    const prompt = renderTemplate("grounding-audit", {
+      SLUG: target,
+      TITLE: title,
+      COMPANY: company,
+      AUDIT_PATH: rel(audit),
+      BANK_PATH: bank.path,
+      RESUME_PATH: rel(checkout("resume.md", app.doc.resume.content)),
+      LETTER_PATH: rel(checkout("cover-letter.md", app.doc.cover_letter?.content ?? "(no cover letter)")),
+      WORKSHEET_PATH: ws ? rel(checkout("worksheet.yaml", worksheetYaml(ws))) : "(no worksheet)",
+      POSTING_PATH: rel(checkout("posting.md", app.doc.posting?.content ?? "(no posting captured)")),
+      VARIANT_PATH: variant ? rel(checkout("track-variant.md", variant.content)) : "(no track variant)",
+      RUN_ID: label,
+      DATE: today,
+    });
+    const res = await runJudgment({
+      prompt,
+      label,
+      allowedTools: ["Read", "Grep", "Glob", `Edit(${rel(audit)})`, `Write(${rel(audit)})`],
+      denyTools: bank.deny,
+      onOutput: out,
+    });
+    if (noCheckin) return res;
+    const text = readBack("tailor-audit-auto.md");
+    if (!text?.trim()) throw new ValidationError("the run wrote no audit file — nothing checked in");
+    await saveDocument(target, "audit_auto", withAutoMarker(text, "AUTO-AUDIT"), { by: `headless:${label}` });
+    out(`\n[checkin] AI audit for ${target} saved as its own document (the hand audit is untouched)\n`);
+    return res;
+  },
+};
+
+if (!tasks[task]) {
+  console.error(`unknown task "${task}" — known: ${Object.keys(tasks).join(", ")}`);
+  process.exit(1);
+}
+
+try {
+  const res = await tasks[task]();
+  out(`\n[headless] ${task} ${target}: ${res.ok ? "completed" : "completed with errors"} (exit ${res.exitCode})\n`);
+  await closeDb();
+  process.exit(res.ok ? 0 : 1);
+} catch (err) {
+  await die(err);
+}

@@ -1,0 +1,31 @@
+Writing rules (stated inline, binding): all outward-facing prose (resumes,
+cover letters, outreach) passes the no-ai-slop check: no em-dashes, no
+intensifiers or banned adjectives (robust/comprehensive/seamless/significantly),
+no hollow bullets that end on an assertion instead of a checkable fact, no
+filler openers. Role headings format: Title, Company, City, ST (dates) with
+commas.
+
+Distilled no-ai-slop rules (from the no-ai-slop-writing-rules skill; this block
+is the shared text both the Claude and the future local-model backends embed):
+
+1. The em-dash character is banned. Use a semicolon, period, comma, or
+   restructure the sentence.
+2. No intensifiers or banned adjectives: significantly, dramatically,
+   extremely, robust, comprehensive, pivotal, seamless, truly. Replace the
+   word with the number or fact it was standing in for.
+3. No banned verbs: delve, leverage, utilize, foster, bolster, underscore,
+   unveil, streamline. Use plain equivalents.
+4. No hollow statements: every claim ends on a concrete, checkable fact,
+   never on an assertion of importance.
+5. No filler openers or transitions: "In today's world", "It's important to
+   note", "When it comes to", "Furthermore", "Moreover", "That being said".
+   Open on the fact.
+6. No weasel words: "may potentially", "can help to", "might be able to".
+   Either the thing happened or it did not; say which.
+7. No fabricated numbers: every number must be real and attributable (here:
+   traceable to an experience-bank entry). If not, cut it.
+8. Headings name what the section holds; they never tease or dramatize.
+9. Vary sentence rhythm and section shape; three parallel template-shaped
+   sections read as machine output even when each fact is true.
+10. Self-check before finishing: search the text for the em-dash character
+    and each banned word above; fix every hit.

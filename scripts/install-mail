@@ -1,0 +1,89 @@
+#!/bin/bash
+# scripts/install-mail [--uninstall|--print] — the launchd job that checks
+# the user's personal Gmail for job mail every 30 minutes (scripts/mail-sync).
+# The user runs this ONCE by hand, after scripts/gmail-auth (docs/gmail-setup.md);
+# nothing in the repo or the app installs it.
+#
+#   scripts/install-mail             install (or reinstall) the schedule
+#   scripts/install-mail --print     show the plist without installing
+#   scripts/install-mail --uninstall
+#
+# Before a login exists the job exits cleanly with "not connected". A dead
+# login is reported once (Today: "Gmail needs reconnecting") and not retried
+# until scripts/gmail-auth replaces it. No KeepAlive: a failed pass waits for
+# the next interval, never a restart loop.
+set -euo pipefail
+
+# Physical path (pwd -P): launchd cannot read through the ~/Documents symlink.
+REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
+SERVICE_PATH="/opt/homebrew/bin:/opt/homebrew/opt/postgresql@18/bin:/usr/local/bin:/usr/bin:/bin"
+LABEL="${JOBHUNTER_LABEL_PREFIX:-local.job-hunter}.mail"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+NODE_BIN="$(command -v node || true)"
+INTERVAL=1800
+LOG="$REPO/runs/mail-launchd.log"
+
+if [[ "${1:-}" == "--uninstall" ]]; then
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  echo "uninstalled $LABEL"
+  exit 0
+fi
+
+if [[ -z "$NODE_BIN" ]]; then
+  echo "node not found on PATH — install Node first" >&2
+  exit 1
+fi
+case "$REPO" in
+  "$HOME/Documents/"*|"$HOME/Desktop/"*|"$HOME/Downloads/"*)
+    echo "refusing to install from $REPO: launchd services cannot read macOS-protected folders (TCC)." >&2
+    exit 1 ;;
+esac
+
+plist_content() {
+  cat <<EOF2
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$NODE_BIN</string>
+    <string>$REPO/scripts/mail-sync</string>
+  </array>
+  <key>WorkingDirectory</key><string>$REPO</string>
+  <key>StartInterval</key><integer>$INTERVAL</integer>
+  <key>RunAtLoad</key><true/>
+  <key>LowPriorityIO</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$SERVICE_PATH</string>
+    <key>JOBHUNTER_ROOT</key><string>$REPO</string>
+  </dict>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF2
+}
+
+if [[ "${1:-}" == "--print" ]]; then
+  plist_content
+  exit 0
+fi
+
+if [[ ! -f "$REPO/.secrets/gmail-token.json" ]]; then
+  echo "note: Gmail is not connected yet (no .secrets/gmail-token.json). The job will exit 'not connected' until you run scripts/gmail-auth." >&2
+fi
+
+mkdir -p "$REPO/runs" "$(dirname "$PLIST")"
+plist_content > "$PLIST"
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+sleep 1
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+echo "installed $LABEL — every $((INTERVAL / 60)) minutes, and once now"
+echo "plist: $PLIST"
+echo "logs:  $LOG   (status also on Settings, Gmail)"
+echo "remove: scripts/install-mail --uninstall"
